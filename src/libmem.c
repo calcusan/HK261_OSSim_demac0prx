@@ -555,6 +555,40 @@ addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t 
 
 
 
+/*dma_region_mm - a register id names a user region, or else a kmalloc region
+ *@caller: caller
+ *@rgid: memory region ID
+ *@rg: return the region
+ */
+static struct mm_struct *dma_region_mm(struct pcb_t *caller, uint32_t rgid, struct vm_rg_struct **rg)
+{
+  struct mm_struct *mms[2] = { caller->mm, caller->krnl->mm };
+  int i;
+
+  for (i = 0; i < 2; i++)
+  {
+    struct vm_rg_struct *r = get_symrg_byid(mms[i], rgid);
+    if (r != NULL && r->rg_end > r->rg_start)
+    {
+      *rg = r;
+      return mms[i];
+    }
+  }
+  return NULL;
+}
+
+/*dma_phys - translate a virtual address of mm to a MEMRAM physical address */
+static int dma_phys(struct pcb_t *caller, struct mm_struct *mm, addr_t vaddr, addr_t *paddr)
+{
+  int fpn;
+
+  if (pg_getpage(mm, PAGING_PGN(vaddr), &fpn, caller) != 0)
+    return -1;
+
+  *paddr = (addr_t)fpn * PAGING_PAGESZ + PAGING_OFFST(vaddr);
+  return 0;
+}
+
 /*libmem_dma_memcpy - DMA memcpy
  *@caller: caller
  *@src: source region
@@ -564,19 +598,51 @@ addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t 
  */
 int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide DMA mempy */
+  struct vm_rg_struct *srg = NULL, *drg = NULL;
+  struct mm_struct *smm, *dmm;
+  struct krnl_t *krnl;
+  addr_t done = 0;
+  int ret = 0;
 
-  //struct krnl_t *krnl = caller->krnl;
+  if (caller == NULL || caller->mm == NULL || (krnl = caller->krnl) == NULL || krnl->mm == NULL)
+    return -1;
+  if (size == 0)
+    return 0;
 
-  /*
-   *  TODO: provide asynchronous dma memcpy
-   *        handling the dma_done_callback
-   */
-  //do_dma(caller, (uint64_t) src, (uint64_t) dst, (uint64_t) size);
-  //krnl->...
-  //krnl->...
+  pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&kmm_lock);
 
-  return 0;
+  smm = dma_region_mm(caller, src, &srg);
+  dmm = dma_region_mm(caller, dst, &drg);
+  if (smm == NULL || dmm == NULL ||
+      srg->rg_start + offset + size > srg->rg_end ||
+      drg->rg_start + offset + size > drg->rg_end)
+    ret = -1;
+
+  /* shortcut: waits for each do_dma to return; go async once M5's do_dma reports
+   * completion through dma_done_callback and the scheduler can block a process */
+  while (ret == 0 && done < size)
+  {
+    /* One descriptor per physically contiguous piece: split at page boundaries */
+    addr_t sva = srg->rg_start + offset + done;
+    addr_t dva = drg->rg_start + offset + done;
+    addr_t chunk = size - done, spa, dpa;
+
+    if (PAGING_PAGESZ - PAGING_OFFST(sva) < chunk)
+      chunk = PAGING_PAGESZ - PAGING_OFFST(sva);
+    if (PAGING_PAGESZ - PAGING_OFFST(dva) < chunk)
+      chunk = PAGING_PAGESZ - PAGING_OFFST(dva);
+
+    /* do_dma (M5) receives MEMRAM physical addresses, already validated */
+    if (dma_phys(caller, smm, sva, &spa) != 0 || dma_phys(caller, dmm, dva, &dpa) != 0 ||
+        do_dma(caller, spa, dpa, chunk) != 0)
+      ret = -1;
+    done += chunk;
+  }
+
+  pthread_mutex_unlock(&kmm_lock);
+  pthread_mutex_unlock(&mmvm_lock);
+  return ret;
 }
 
 
