@@ -74,11 +74,13 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
      return -1;
    }
  
-   pthread_mutex_lock(&mmvm_lock);
+  pthread_mutex_lock(&mmvm_lock);
+
   struct vm_rg_struct rgnode;
+  
   struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
   int inc_sz=0;
-
+  int num_mapped_paged;
   if (get_free_vmrg_area(caller, vmaid, size, &rgnode) == 0)
   {
     caller->mm->symrgtbl[rgid].rg_start = rgnode.rg_start;
@@ -86,11 +88,19 @@ int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *allo
  
     *alloc_addr = rgnode.rg_start;
 
+    
+    vm_map_ram(caller, caller->mm->mmap->vm_start, caller->mm->mmap->vm_end, rgnode.rg_start, num_mapped_pages, NULL);
+    
     pthread_mutex_unlock(&mmvm_lock);
     return 0;
   }
 
   /* TODO get_free_vmrg_area FAILED handle the region management (Fig.6)*/
+struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
+  if (cur_vma == NULL) {
+     pthread_mutex_unlock(&mmvm_lock);
+     return -1;
+  }
 
   /*Attempt to increate limit to get space */
 #ifdef MM64
