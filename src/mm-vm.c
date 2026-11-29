@@ -130,18 +130,47 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
  */
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
 {
-  /* TOTO with new address scheme, the size need tobe aligned 
-   *      the raw inc_sz maybe not fit pagesize
-   */ 
+#ifdef MM64
+  const addr_t pgsz = PAGING64_PAGESZ;
+#else
+  const addr_t pgsz = PAGING_PAGESZ;
+#endif
+  struct vm_area_struct *cur_vma;
+  struct vm_rg_struct mapped_rg;
+  addr_t new_sbrk, old_end, new_end;
 
-  /* 
-   * TODO Validate overlap of obtained region 
-   *if (validate_overlap_vm_area(caller, vmaid, area->rg_start, area->rg_end) < 0)
-   *   return -1;  //Overlap and failed allocation 
-   */
+  if (caller == NULL || caller->mm == NULL || inc_sz == 0)
+    return -1;
 
-  /* TODO: Obtain the new vm area based on vmaid */
+  /* Obtain the vm area based on vmaid */
+  cur_vma = get_vma_by_num(caller->mm, vmaid);
+  if (cur_vma == NULL)
+    return -1;
 
+  new_sbrk = cur_vma->sbrk + inc_sz;
+  if (new_sbrk < cur_vma->sbrk) /* address overflow */
+    return -1;
+
+  /* The space between sbrk and vm_end is already mapped: just move sbrk */
+  old_end = cur_vma->vm_end;
+  if (new_sbrk <= old_end)
+  {
+    cur_vma->sbrk = new_sbrk;
+    return 0;
+  }
+
+  /* The raw inc_sz may not fit the page size: map whole pages up to new_sbrk */
+  new_end = DIV_ROUND_UP(new_sbrk, pgsz) * pgsz;
+
+  if (validate_overlap_vm_area(caller, vmaid, old_end, new_end) < 0)
+    return -1; /* Overlap and failed allocation */
+
+  if (vm_map_ram(caller, old_end, new_end, old_end,
+                 (int)((new_end - old_end) / pgsz), &mapped_rg) != 0)
+    return -1;
+
+  cur_vma->vm_end = new_end;
+  cur_vma->sbrk = new_sbrk;
 
   return 0;
 }
