@@ -70,7 +70,7 @@ struct vm_rg_struct *get_symrg_byid(struct mm_struct *mm, int rgid)
 int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
   /*Allocate at the toproof */
-   if (caller == NULL || alloc_addr == NULL || size <= 0 || vmaid < 0 || rgid < 0 || rgid > PAGING_MAX_SYMTBL_SZ) {
+   if (caller == NULL || alloc_addr == NULL || size <= 0 || vmaid < 0 || rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ) {
      return -1;
    }
  
