@@ -130,6 +130,21 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
  */
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
 {
+  if (caller == NULL)
+    return -1;
+
+  return inc_vma_limit_mm(caller, caller->mm, vmaid, inc_sz);
+}
+
+/*inc_vma_limit_mm - grow vm area vmaid of a given mm (process or kernel)
+ *@caller: caller
+ *@mm: memory map that owns the vm area
+ *@vmaid: ID vm area to grow
+ *@inc_sz: increment size
+ *
+ */
+int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr_t inc_sz)
+{
 #ifdef MM64
   const addr_t pgsz = PAGING64_PAGESZ;
 #else
@@ -139,11 +154,11 @@ int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
   struct vm_rg_struct mapped_rg;
   addr_t new_sbrk, old_end, new_end;
 
-  if (caller == NULL || caller->mm == NULL || inc_sz == 0)
+  if (caller == NULL || mm == NULL || inc_sz == 0)
     return -1;
 
   /* Obtain the vm area based on vmaid */
-  cur_vma = get_vma_by_num(caller->mm, vmaid);
+  cur_vma = get_vma_by_num(mm, vmaid);
   if (cur_vma == NULL)
     return -1;
 
@@ -162,7 +177,8 @@ int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
   /* The raw inc_sz may not fit the page size: map whole pages up to new_sbrk */
   new_end = DIV_ROUND_UP(new_sbrk, pgsz) * pgsz;
 
-  if (validate_overlap_vm_area(caller, vmaid, old_end, new_end) < 0)
+  /* validate_overlap_vm_area only knows caller->mm */
+  if (mm == caller->mm && validate_overlap_vm_area(caller, vmaid, old_end, new_end) < 0)
     return -1; /* Overlap and failed allocation */
 
   if (vm_map_ram(caller, old_end, new_end, old_end,

@@ -496,18 +496,21 @@ int libwrite(
 
 int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
 {
-  /* 
-   * TODO: provide OS level management
-   *       and forward the request to helper
-   */
-//addr_t  addr;
-//int val = ...
+  addr_t addr;
 
-  /* 
-   * TODO: provide OS kmem allocation validation
-   */
+  /* OS kmem allocation validation: the request comes from a user program */
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL ||
+      size == 0 || reg_index >= PAGING_MAX_SYMTBL_SZ)
+    return -1;
 
-  return 0;
+  /* Forward the request to the kernel allocator, vmaid 0 by default */
+  int val = (__kmalloc(caller, 0, reg_index, size, &addr) == 0) ? 0 : -1;
+
+#ifdef IODUMP
+  printf("Kmalloc region %u with size %u, return status: %d\n", reg_index, size, val);
+#endif
+
+  return val;
 }
 
 
@@ -520,15 +523,34 @@ int libkmem_malloc(struct pcb_t * caller, uint32_t size, uint32_t reg_index)
  */
 addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
-  /* TODO: provide OS kernel memory allocation
-   *       update krnl_pgd for OS kernel level management */
+  struct mm_struct *kmm = caller->krnl->mm;
 
-  //struct krnl_t *krnl = caller->krnl;
-  //krnl->symrgtbl...
-  //krnl->krnl_pgd ...
+  pthread_mutex_lock(&kmm_lock);
 
+  struct vm_area_struct *kvma = get_vma_by_num(kmm, vmaid);
+  if (kvma == NULL)
+  {
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+
+  /* Kernel memory is a simple continuous allocation (spec 2.2): take it at sbrk */
+  addr_t old_sbrk = kvma->sbrk;
+
+  /* shortcut: frames come from vm_map_ram, not guaranteed physically contiguous;
+   * search a contiguous run in MEMRAM once alloc_pages_range is implemented */
+  if (inc_vma_limit_mm(caller, kmm, vmaid, size) != 0)
+  {
+    pthread_mutex_unlock(&kmm_lock);
+    return -1;
+  }
+
+  kmm->symrgtbl[rgid].rg_start = old_sbrk;
+  kmm->symrgtbl[rgid].rg_end = old_sbrk + size;
+  *alloc_addr = old_sbrk;
+
+  pthread_mutex_unlock(&kmm_lock);
   return 0;
-
 }
 
 
