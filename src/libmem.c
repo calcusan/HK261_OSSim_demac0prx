@@ -72,7 +72,7 @@ int delist_vm_freerg_list(struct mm_struct *mm, struct vm_rg_struct *rg_elmt)
  */
 struct vm_rg_struct *get_symrg_byid(struct mm_struct *mm, int rgid)
 {
-  if (rgid < 0 || rgid > PAGING_MAX_SYMTBL_SZ)
+  if (mm == NULL || rgid < 0 || rgid >= PAGING_MAX_SYMTBL_SZ)
     return NULL;
 
   return &mm->symrgtbl[rgid];
@@ -262,7 +262,7 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
  */
 int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
 {
-  if (mm == NULL || pgn < 0 || pgn > PAGING_MAX_PGN || fpn == NULL || caller == NULL) return -1;
+  if (mm == NULL || pgn < 0 || pgn >= PAGING_MAX_PGN || fpn == NULL || caller == NULL) return -1;
 
   uint64_t pte = pte_get_entry(caller->mm, pgn, caller);
 
@@ -272,12 +272,11 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
     addr_t vicpte;
     addr_t vicfpn, swpfpn;
     struct sc_regs regs;
-    
-    /* TODO Initialize the target frame storing our variable */
-  addr_t tgtfpn = PAGING_PTE_SWP(pte);
 
-    /* TODO: Play with your paging theory here */
-    /* Find victim page */
+    /* The target page currently lives in MEMSWP at this frame */
+    addr_t tgtfpn = PAGING_PTE_SWP(pte);
+
+    /* Find victim page (FIFO) */
     if (find_victim_page(caller->mm, &vicpgn) == -1)
     {
       return -1;
@@ -389,21 +388,23 @@ int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
  */
 int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-   pthread_mutex_lock(&mmvm_lock);
+  if (caller == NULL || caller->mm == NULL || data == NULL)
+    return -1;
+
+  pthread_mutex_lock(&mmvm_lock);
   struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
 
-  struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
+  /* Invalid memory identify: unknown region/area, or offset outside the region */
+  if (currg == NULL || cur_vma == NULL || currg->rg_start + offset >= currg->rg_end)
+  {
+    pthread_mutex_unlock(&mmvm_lock);
+    return -1;
+  }
 
-  /* TODO Invalid memory identify */
-    if (currg == NULL || cur_vma == NULL)
-   { /* Invalid memory identify */
-     pthread_mutex_unlock(&mmvm_lock);
-     return -1;
-   }
-
-  pg_getval(caller->krnl->mm, currg->rg_start + offset, data, caller);
+  int ret = pg_getval(caller->mm, currg->rg_start + offset, data, caller);
   pthread_mutex_unlock(&mmvm_lock);
-  return 0;
+  return ret;
 }
 
 /*libread - PAGING-based read a region memory */
@@ -413,11 +414,11 @@ int libread(
     addr_t offset,    // Source address = [source] + [offset]
     uint32_t* destination)
 {
-  BYTE data;
-printf("%s:%d\n",__func__,__LINE__);
+  BYTE data = 0;
   int val = __read(proc, 0, source, offset, &data);
 
-  *destination = data;
+  if (val == 0)
+    *destination = data;
 #ifdef IODUMP
   /* TODO dump IO content (if needed) */
   printf("read region=%u offset=" FORMAT_ADDR " value=%d\n", source, offset, data);
@@ -441,21 +442,24 @@ printf("%s:%d\n",__func__,__LINE__);
  */
 int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
+  if (caller == NULL || caller->mm == NULL)
+    return -1;
+
   pthread_mutex_lock(&mmvm_lock);
-  struct vm_rg_struct *currg = get_symrg_byid(caller->krnl->mm, rgid);
+  struct vm_rg_struct *currg = get_symrg_byid(caller->mm, rgid);
+  struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
 
-  struct vm_area_struct *cur_vma = get_vma_by_num(caller->krnl->mm, vmaid);
-
-  if (currg == NULL || cur_vma == NULL) /* Invalid memory identify */
+  /* Invalid memory identify: unknown region/area, or offset outside the region */
+  if (currg == NULL || cur_vma == NULL || currg->rg_start + offset >= currg->rg_end)
   {
     pthread_mutex_unlock(&mmvm_lock);
     return -1;
   }
 
-  pg_setval(caller->krnl->mm, currg->rg_start + offset, value, caller);
+  int ret = pg_setval(caller->mm, currg->rg_start + offset, value, caller);
 
   pthread_mutex_unlock(&mmvm_lock);
-  return 0;
+  return ret;
 }
 
 /*libwrite - PAGING-based write a region memory */
@@ -682,9 +686,13 @@ int free_pcb_memph(struct pcb_t *caller)
  */
 int find_victim_page(struct mm_struct *mm, addr_t *retpgn)
 {
+  if (mm == NULL || retpgn == NULL)
+    return -1;
+
   struct pgn_t *pg = mm->fifo_pgn;
 
-  /* TODO: Implement the theorical mechanism to find the victim page */
+  /* FIFO: enlist_pgn_node pushes new pages at the head,
+   * so the oldest page (the victim) is the tail of the list */
   if (!pg)
   {
     return -1;
@@ -696,7 +704,12 @@ int find_victim_page(struct mm_struct *mm, addr_t *retpgn)
     pg = pg->pg_next;
   }
   *retpgn = pg->pgn;
-  prev->pg_next = NULL;
+
+  /* Unlink the tail; if it was the only node, the list becomes empty */
+  if (prev == NULL)
+    mm->fifo_pgn = NULL;
+  else
+    prev->pg_next = NULL;
 
   free(pg);
 
