@@ -264,7 +264,7 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
 {
   if (mm == NULL || pgn < 0 || pgn >= PAGING_MAX_PGN || fpn == NULL || caller == NULL) return -1;
 
-  uint64_t pte = pte_get_entry(caller->mm, pgn, caller);
+  uint64_t pte = pte_get_entry(mm, pgn, caller);
 
   if (!PAGING_PAGE_PRESENT(pte))
   { /* Page is not online, make it actively living */
@@ -277,7 +277,7 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
     addr_t tgtfpn = PAGING_PTE_SWP(pte);
 
     /* Find victim page (FIFO) */
-    if (find_victim_page(caller->mm, &vicpgn) == -1)
+    if (find_victim_page(mm, &vicpgn) == -1)
     {
       return -1;
     }
@@ -289,7 +289,7 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
     }
 
     /* The victim's RAM frame will hold the target page */
-    vicpte = pte_get_entry(caller->mm, vicpgn, caller);
+    vicpte = pte_get_entry(mm, vicpgn, caller);
     vicfpn = PAGING_FPN(vicpte);
 
     /* Copy victim frame to swap: SWP(vicfpn --> swpfpn)
@@ -310,12 +310,12 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
 
     /* Update page table */
     pte_set_swap(caller, vicpgn, caller->krnl->active_mswp_id, swpfpn); /* victim swapped out */
-    pte_set_fpn(caller->mm, pgn, vicfpn, caller);                         /* target now online */
+    pte_set_fpn(mm, pgn, vicfpn, caller);                         /* target now online */
 
-    enlist_pgn_node(&caller->mm->fifo_pgn, pgn);
+    enlist_pgn_node(&mm->fifo_pgn, pgn);
   }
 
-  *fpn = PAGING_FPN(pte_get_entry(caller->mm,pgn, caller));
+  *fpn = PAGING_FPN(pte_get_entry(mm, pgn, caller));
 
   return 0;
 }
@@ -582,28 +582,36 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
 
 int libkmem_copy_from_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_user_mem(...)
-  //__write_kernel_mem(...);
+  BYTE b;
+  uint32_t i;
+
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL)
+    return -1;
+
+  /* The kernel range was mapped by kmalloc; copy byte by byte, user -> kernel */
+  for (i = 0; i < size; i++)
+    if (__read_user_mem(caller, 0, source, offset + i, &b) != 0 ||
+        __write_kernel_mem(caller, 0, destination, offset + i, b) != 0)
+      return -1;
 
   return 0;
 }
 
 int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destination, uint32_t offset, uint32_t size)
 {
-  /* TODO: provide OS level management kmem
-   */
-  /*
-   * TODO: Map kernel address range
-   */
-  //__read_kernel_mem(...)
-  //__write_user_mem(...);
+  BYTE b;
+  uint32_t i;
 
-  return 1;
+  if (caller == NULL || caller->krnl == NULL || caller->krnl->mm == NULL)
+    return -1;
+
+  /* Copy byte by byte, kernel -> user */
+  for (i = 0; i < size; i++)
+    if (__read_kernel_mem(caller, 0, source, offset + i, &b) != 0 ||
+        __write_user_mem(caller, 0, destination, offset + i, b) != 0)
+      return -1;
+
+  return 0;
 }
 
 
@@ -616,10 +624,16 @@ int libkmem_copy_to_user(struct pcb_t *caller, uint32_t source, uint32_t destina
  */
 int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  /* TODO: provide OS memory operator for kernel memory region */
-  //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
+  struct mm_struct *kmm = caller->krnl->mm;
+  int ret = -1;
 
-  return 0;
+  pthread_mutex_lock(&kmm_lock);
+  struct vm_rg_struct *rg = get_symrg_byid(kmm, rgid);
+  if (rg != NULL && get_vma_by_num(kmm, vmaid) != NULL && rg->rg_start + offset < rg->rg_end)
+    ret = pg_getval(kmm, rg->rg_start + offset, data, caller);
+  pthread_mutex_unlock(&kmm_lock);
+
+  return ret;
 }
 
 /*__write_kernel_mem - write a kernel region memory
@@ -631,10 +645,16 @@ int __read_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, 
  */
 int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
-  /* TODO: provide OS memory operator for kernel memory region */
-  //krnl->krnl_pgd ... or krnl->pgd ... based on kmem implementation strategy
+  struct mm_struct *kmm = caller->krnl->mm;
+  int ret = -1;
 
-  return 0;
+  pthread_mutex_lock(&kmm_lock);
+  struct vm_rg_struct *rg = get_symrg_byid(kmm, rgid);
+  if (rg != NULL && get_vma_by_num(kmm, vmaid) != NULL && rg->rg_start + offset < rg->rg_end)
+    ret = pg_setval(kmm, rg->rg_start + offset, value, caller);
+  pthread_mutex_unlock(&kmm_lock);
+
+  return ret;
 }
 
 /*__read_user_mem - read value in user region memory
@@ -646,10 +666,8 @@ int __write_kernel_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset,
  */
 int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data)
 {
-  /* TODO: provide OS level management user memory access */
-  //krnl->pgd ... or krnl->krnl_pgd  ... based on kmem implementation strategy
-
-   return 0;
+  /* Same checks and page access as a user read */
+  return __read(caller, vmaid, rgid, offset, data);
 }
 
 
@@ -662,10 +680,8 @@ int __read_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BY
  */
 int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value)
 {
-  /* TODO: provide OS level management user memory access */
-  //krnl->pgd ... or krnl->krnl_pgd  ... based on kmem implementation strategy
-
-  return 0;
+  /* Same checks and page access as a user write */
+  return __write(caller, vmaid, rgid, offset, value);
 }
 
 
