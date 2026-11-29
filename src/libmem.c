@@ -70,7 +70,11 @@ struct vm_rg_struct *get_symrg_byid(struct mm_struct *mm, int rgid)
 int __alloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr)
 {
   /*Allocate at the toproof */
-  pthread_mutex_lock(&mmvm_lock);
+   if (caller == NULL || alloc_addr == NULL || size <= 0 || vmaid < 0 || rgid < 0 || rgid > PAGING_MAX_SYMTBL_SZ) {
+     return -1;
+   }
+ 
+   pthread_mutex_lock(&mmvm_lock);
   struct vm_rg_struct rgnode;
   struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
   int inc_sz=0;
