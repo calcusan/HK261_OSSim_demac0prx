@@ -130,18 +130,63 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
  */
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz)
 {
-  /* TOTO with new address scheme, the size need tobe aligned 
-   *      the raw inc_sz maybe not fit pagesize
-   */ 
+  if (caller == NULL)
+    return -1;
 
-  /* 
-   * TODO Validate overlap of obtained region 
-   *if (validate_overlap_vm_area(caller, vmaid, area->rg_start, area->rg_end) < 0)
-   *   return -1;  //Overlap and failed allocation 
-   */
+  return inc_vma_limit_mm(caller, caller->mm, vmaid, inc_sz);
+}
 
-  /* TODO: Obtain the new vm area based on vmaid */
+/*inc_vma_limit_mm - grow vm area vmaid of a given mm (process or kernel)
+ *@caller: caller
+ *@mm: memory map that owns the vm area
+ *@vmaid: ID vm area to grow
+ *@inc_sz: increment size
+ *
+ */
+int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr_t inc_sz)
+{
+#ifdef MM64
+  const addr_t pgsz = PAGING64_PAGESZ;
+#else
+  const addr_t pgsz = PAGING_PAGESZ;
+#endif
+  struct vm_area_struct *cur_vma;
+  struct vm_rg_struct mapped_rg;
+  addr_t new_sbrk, old_end, new_end;
 
+  if (caller == NULL || mm == NULL || inc_sz == 0)
+    return -1;
+
+  /* Obtain the vm area based on vmaid */
+  cur_vma = get_vma_by_num(mm, vmaid);
+  if (cur_vma == NULL)
+    return -1;
+
+  new_sbrk = cur_vma->sbrk + inc_sz;
+  if (new_sbrk < cur_vma->sbrk) /* address overflow */
+    return -1;
+
+  /* The space between sbrk and vm_end is already mapped: just move sbrk */
+  old_end = cur_vma->vm_end;
+  if (new_sbrk <= old_end)
+  {
+    cur_vma->sbrk = new_sbrk;
+    return 0;
+  }
+
+  /* The raw inc_sz may not fit the page size: map whole pages up to new_sbrk */
+  new_end = DIV_ROUND_UP(new_sbrk, pgsz) * pgsz;
+
+  /* validate_overlap_vm_area only knows caller->mm */
+  if (mm == caller->mm && validate_overlap_vm_area(caller, vmaid, old_end, new_end) < 0)
+    return -1; /* Overlap and failed allocation */
+
+  if (vm_map_ram(caller, old_end, new_end, old_end,
+                 (int)((new_end - old_end) / pgsz), &mapped_rg) != 0)
+    return -1;
+
+  cur_vma->vm_end = new_end;
+  cur_vma->sbrk = new_sbrk;
 
   return 0;
 }
