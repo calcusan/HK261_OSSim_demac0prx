@@ -47,10 +47,21 @@ static enum ins_opcode_t get_opcode(char * opt) {
 struct pcb_t * load(const char * path) {
 	/* Create new PCB for the new process */
 	struct pcb_t * proc = (struct pcb_t * )malloc(sizeof(struct pcb_t));
+	if (proc == NULL) {
+		fprintf(stderr, "Cannot allocate PCB\n");
+		exit(1);
+	}
+	memset(proc, 0, sizeof(struct pcb_t));
 	proc->pid = avail_pid;
 	avail_pid++;
 	proc->page_table =
 		(struct page_table_t*)malloc(sizeof(struct page_table_t));
+	if (proc->page_table == NULL) {
+		fprintf(stderr, "Cannot allocate page table\n");
+		free(proc);
+		exit(1);
+	}
+	memset(proc->page_table, 0, sizeof(struct page_table_t));
 	proc->bp = PAGE_SIZE;
 	proc->pc = 0;
 
@@ -63,21 +74,49 @@ struct pcb_t * load(const char * path) {
 	snprintf(proc->path, sizeof(proc->path), "%s", path);
 	char opcode[32];
 	proc->code = (struct code_seg_t*)malloc(sizeof(struct code_seg_t));
-	fscanf(file, "%u %u", &proc->priority, &proc->code->size);
+	if (proc->code == NULL) {
+		fprintf(stderr, "Cannot allocate code segment\n");
+		fclose(file);
+		exit(1);
+	}
+	if (fscanf(file, "%u %u", &proc->priority, &proc->code->size) != 2) {
+		fprintf(stderr, "Malformed process description at '%s'\n", path);
+		fclose(file);
+		exit(1);
+	}
+	if (proc->code->size == 0) {
+		fprintf(stderr, "Process '%s' has no instructions\n", path);
+		fclose(file);
+		exit(1);
+	}
 	proc->code->text = (struct inst_t*)malloc(
 		sizeof(struct inst_t) * proc->code->size
 	);
+	if (proc->code->text == NULL) {
+		fprintf(stderr, "Cannot allocate process instructions\n");
+		fclose(file);
+		exit(1);
+	}
+	memset(proc->code->text, 0,
+		sizeof(struct inst_t) * proc->code->size);
 	uint32_t i = 0;
 	char buf[200];
 	for (i = 0; i < proc->code->size; i++) {
-		fscanf(file, "%s", opcode);
+		if (fscanf(file, "%31s", opcode) != 1) {
+			fprintf(stderr, "Missing instruction %u in '%s'\n", i, path);
+			fclose(file);
+			exit(1);
+		}
 		proc->code->text[i].opcode = get_opcode(opcode);
+		int expected = 0;
+		int scanned = 0;
 		switch(proc->code->text[i].opcode) {
 		case CALC:
 			break;
 		case KMALLOC:
 		case ALLOC:
-			fscanf(
+			expected = 2;
+			scanned = fscanf(
 				file,
 				"" FORMAT_ARG " " FORMAT_ARG "\n",
 				&proc->code->text[i].arg_0,
@@ -85,11 +124,14 @@ struct pcb_t * load(const char * path) {
 			);
 			break;
 		case FREE:
-			fscanf(file, "" FORMAT_ARG "\n", &proc->code->text[i].arg_0);
+			expected = 1;
+			scanned = fscanf(file, "" FORMAT_ARG "\n",
+				&proc->code->text[i].arg_0);
 			break;
 		case READ:
 		case WRITE:
-			fscanf(
+			expected = 3;
+			scanned = fscanf(
 				file,
 				"" FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG "\n",
 				&proc->code->text[i].arg_0,
@@ -101,19 +143,29 @@ struct pcb_t * load(const char * path) {
 		case COPY_FROM_USER:
 		case COPY_TO_USER:
 		case SYSCALL:
-			fgets(buf, sizeof(buf), file);
-			sscanf(buf, "" FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG "",
-			           &proc->code->text[i].arg_0,
-			           &proc->code->text[i].arg_1,
-			           &proc->code->text[i].arg_2,
-			           &proc->code->text[i].arg_3
-			);
+			expected = 4;
+			if (fgets(buf, sizeof(buf), file) != NULL) {
+				scanned = sscanf(buf,
+					"" FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG "",
+					&proc->code->text[i].arg_0,
+					&proc->code->text[i].arg_1,
+					&proc->code->text[i].arg_2,
+					&proc->code->text[i].arg_3
+				);
+			}
 			break;
 		default:
 			printf("Opcode: %s\n", opcode);
 			exit(1);
 		}
+		if (scanned != expected) {
+			fprintf(stderr, "Malformed operands for instruction %u in '%s'\n",
+				i, path);
+			fclose(file);
+			exit(1);
+		}
 	}
+	fclose(file);
 	return proc;
 }
 
