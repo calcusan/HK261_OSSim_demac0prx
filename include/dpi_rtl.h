@@ -26,6 +26,11 @@ int dpi_rtl_dma_copy(uint64_t src_offset, uint64_t dst_offset, uint64_t length);
 int dpi_rtl_dma_is_available(void);
 void dma_done_callback(void);
 
+// Clock cycles used by the last dpi_rtl_dma_copy() (for statistics)
+uint64_t dpi_rtl_last_cycles(void);
+// Total clock cycles since rtl_dma_init_simulation()
+uint64_t dpi_rtl_total_cycles(void);
+
 #ifdef __cplusplus
 }
 #endif
