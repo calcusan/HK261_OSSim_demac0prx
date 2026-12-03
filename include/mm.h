@@ -1,4 +1,5 @@
 #ifndef MM_H
+#define MM_H
 
 #include "common.h"
 #include "bitops.h"
@@ -99,8 +100,22 @@ extern "C" {
 
 /* Memory range operator */
 /* TODO implement the INCLUDE and OVERLAP checking mechanism */
-#define INCLUDE(x1,x2,y1,y2) (0)
-#define OVERLAP(x1,x2,y1,y2) (0)
+static inline int paging_range_contains(addr_t outer_start, addr_t outer_end,
+                                        addr_t inner_start, addr_t inner_end)
+{
+  return outer_start <= inner_start && inner_start <= inner_end &&
+         inner_end <= outer_end;
+}
+
+static inline int paging_ranges_overlap(addr_t a_start, addr_t a_end,
+                                        addr_t b_start, addr_t b_end)
+{
+  return a_start < a_end && b_start < b_end &&
+         a_start < b_end && b_start < a_end;
+}
+
+#define INCLUDE(x1, x2, y1, y2) paging_range_contains((x1), (x2), (y1), (y2))
+#define OVERLAP(x1, x2, y1, y2) paging_ranges_overlap((x1), (x2), (y1), (y2))
 
 /* VM region prototypes */
 struct vm_rg_struct * init_vm_rg(addr_t rg_start, addr_t rg_end);

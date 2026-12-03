@@ -12,6 +12,7 @@
 #define OSMM_H
 
 #include <stdint.h>
+#include "os-cfg.h"
 
 #define MM_PAGING
 #define PAGING_MAX_MMSWP 4 /* max number of supported swapped space */
@@ -119,6 +120,10 @@ struct mm_struct {
 
    /* kmem cache pool */
    struct kcache_pool_struct *kcpooltbl;
+
+#ifdef MM64
+   struct framephy_struct *pending_ram_frames;
+#endif
 
 };
 
