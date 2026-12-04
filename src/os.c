@@ -24,13 +24,14 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
 
 static int time_slot;
 static int num_cpus;
-static int done = 0;
+static atomic_bool loader_done = ATOMIC_VAR_INIT(false);
 static struct krnl_t os;
 
 #ifdef MM_PAGING
@@ -74,10 +75,6 @@ static void * cpu_routine(void * args) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
 			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
 		}else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
@@ -101,7 +98,7 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Recheck process status after loading new process */
-		if (proc == NULL && done) {
+		if (proc == NULL && atomic_load(&loader_done)) {
 			/* No process to run, exit */
 			printf("\tCPU %d stopped\n", id);
 			break;
@@ -194,7 +191,7 @@ static void * ld_routine(void * args) {
 	}
 	free(ld_processes.path);
 	free(ld_processes.start_time);
-	done = 1;
+	atomic_store(&loader_done, true);
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }

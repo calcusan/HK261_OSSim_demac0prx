@@ -1,10 +1,42 @@
 
 #include "loader.h"
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static uint32_t avail_pid = 1;
+
+static int parse_syscall_args(char *buf, struct inst_t *ins) {
+	arg_t *args[] = {
+		&ins->arg_0,
+		&ins->arg_1,
+		&ins->arg_2,
+		&ins->arg_3
+	};
+	char *cursor = buf;
+	int count = 0;
+
+	while (*cursor != '\0') {
+		while (isspace((unsigned char)*cursor))
+			cursor++;
+		if (*cursor == '\0')
+			break;
+		if (count == 4)
+			return -1;
+
+		char *end;
+		errno = 0;
+		unsigned long long value = strtoull(cursor, &end, 10);
+		if (end == cursor || errno == ERANGE)
+			return -1;
+		*args[count++] = (arg_t)value;
+		cursor = end;
+	}
+
+	return count > 0 ? 0 : -1;
+}
 
 #define OPT_CALC	"calc"
 #define OPT_ALLOC	"alloc"
@@ -139,10 +171,19 @@ struct pcb_t * load(const char * path) {
 				&proc->code->text[i].arg_2
 			);
 			break;
+		case SYSCALL:
+			if (fgets(buf, sizeof(buf), file) == NULL ||
+				parse_syscall_args(buf, &proc->code->text[i]) != 0) {
+				fprintf(stderr,
+					"Malformed operands for instruction %u in '%s'\n",
+					i, path);
+				fclose(file);
+				exit(1);
+			}
+			break;
 		case DMA_MEMCPY:
 		case COPY_FROM_USER:
 		case COPY_TO_USER:
-		case SYSCALL:
 			expected = 4;
 			if (fgets(buf, sizeof(buf), file) != NULL) {
 				scanned = sscanf(buf,
