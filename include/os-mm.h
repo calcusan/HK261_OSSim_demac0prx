@@ -121,10 +121,6 @@ struct mm_struct {
    /* kmem cache pool */
    struct kcache_pool_struct *kcpooltbl;
 
-#ifdef MM64
-   struct framephy_struct *pending_ram_frames;
-#endif
-
 };
 
 

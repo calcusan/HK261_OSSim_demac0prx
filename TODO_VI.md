@@ -2,34 +2,34 @@
 
 | Thông tin | Giá trị |
 | --- | --- |
-| Cập nhật | 03-12-2026 (Asia/Saigon) |
-| Nhánh và phiên bản gốc | `main` · `81686337c033604ced425800bbb566a22d840b5a` |
+| Cập nhật | 04-12-2026 (Asia/Saigon) |
+| Nhánh và phiên bản gốc | `M3-VMM-MLP-MMU-implimentation` · mã bài tập `8168633` · working tree dựa trên `4aaf9e5` |
 | Trạng thái | Giai đoạn 1 · M3 đã qua kiểm thử độc lập · build OS còn vướng phụ thuộc Verilator |
 | Phạm vi | `src/mm64.c`, `include/mm.h`, `include/mm64.h`, `include/os-mm.h` và bốn ca `tests/m3/` |
-| Tài liệu liên quan | [Bản tiếng Anh](../context_EN/TODO.md) · [Bàn giao M3](m3/codex_context/09_SESSION_HANDOFF.md) · [Hợp đồng tích hợp Giai đoạn 0](m3/codex_context/06_API_DEPENDENCIES_AND_INTEGRATION_RISKS.md) |
+| Tài liệu liên quan | [Bản tiếng Anh](TODO_EN.md) |
 
 ## Phần M3 đã triển khai
 
 | Thành phần | Hành vi hiện tại và giới hạn |
 | --- | --- |
 | Cấu hình và hình học | `os-mm.h` nạp `os-cfg.h` trước khi chọn `addr_t` và layout `mm_struct`, kể cả khi được include đầu tiên như trong `sys_mem.c`. MM64 dùng `uint64_t`, trang 4096 byte, offset bit 11–0 và năm chỉ số 9 bit. `get_pd_from_address()` tách bit. `get_pd_from_pagenum()` kiểm tra tràn khi chuyển PGN thành địa chỉ byte. Walk PTE và ánh xạ dải yêu cầu VA canonical 57 bit, với bit 63–57 lặp bit 56. PGN ở đường walk là `VA >> 12` trên VA đã canonical. [Kiểu địa chỉ](../include/os-mm.h#L14) · [Mask offset](../include/mm64.h#L56) · [Tách chỉ số](../src/mm64.c#L69) · [Kiểm tra canonical](../src/mm64.c#L103) · [Walk](../src/mm64.c#L156) |
-| Root và bảng thưa | `init_mm()` nhận vùng lưu trữ do bên gọi cấp, chấp nhận `caller == NULL` cho kernel và tạo PGD rỗng 512 mục cùng VMA0. Lỗi cấp phát để lại `mm` rỗng. Walk chỉ đọc không cấp phát. Setter chỉ gắn nhánh mới khi đã cấp và nối đủ các bảng còn thiếu. Bốn trường con trỏ cấp dưới của `mm_struct` được khởi tạo `NULL`. Các liên kết của cây xuất phát từ `mm->pgd`. [Kiểu bảng](../include/os-mm.h#L101) · [Cấp nhánh](../src/mm64.c#L119) · [Khởi tạo](../src/mm64.c#L532) |
-| PTE | `pte_get_entry()` đọc giá trị qua `mm` chỉ định và trả `0` khi thiếu mục hoặc đầu vào không hợp lệ. `pte_set_entry()` ghi giá trị thô, trả `-1` khi walk hoặc cấp phát thất bại. Ghi `0` xóa mục và tránh cấp nhánh mới. PTE RAM đặt present, chấp nhận FPN 0–8191 và có thể đặt dirty qua `init_pte()`. `pte_set_fpn()` cài PTE RAM sạch. PTE swap đặt swapped, xóa present và dirty, kiểm tra swap type 5 bit và offset 21 bit. `pte_set_swap()` chọn `caller->mm`. [Định dạng](../include/mm.h#L23) · [Mã hóa](../src/mm64.c#L25) · [Các API PTE](../src/mm64.c#L195) |
+| Root và bảng thưa | `init_mm()` tạo PGD rỗng 512 mục, VMA0 và node vùng trống độ dài 0 theo mã bài tập. Hàm giải phóng các phần đã cấp nếu có lỗi. Cấu trúc `mm_struct` giữ nguyên như bản gốc. Walk chỉ đọc không cấp phát, còn setter chỉ gắn nhánh mới khi đã cấp đủ các bảng. [Kiểu bảng](include/os-mm.h#L101) · [Khởi tạo](src/mm64.c#L569) |
+| PTE | `pte_get_entry()` đọc PTE qua `mm` chỉ định và trả `0` khi thiếu mục hoặc đầu vào sai. `pte_set_entry()` ghi giá trị thô. Ghi `0` xóa mục mà không cấp nhánh mới. `init_pte()` giữ hành vi của mã bài tập khi `pre == 0`, tức giữ nguyên PTE. Khi được yêu cầu mã hóa, PTE RAM hỗ trợ FPN 0–8191 và cờ dirty. PTE swap đặt swapped, xóa present và kiểm tra độ rộng các trường. [Định dạng](include/mm.h#L23) · [Mã hóa](src/mm64.c#L25) |
 | Khoảng và frame mượn | `INCLUDE()` và `OVERLAP()` dùng khoảng byte nửa mở `[start,end)`. `vmap_page_range()` ánh xạ dải căn trang vào `caller->mm` bằng các frame bên gọi cấp, từ chối PTE đã tồn tại và duy trì quyền sở hữu danh sách ở bên gọi. Thành công điền `rg_start/rg_end`. Khi thiếu frame, gặp trang đã map hoặc lỗi cấp nhánh, hàm hoàn tác PTE và bảng mới của lần gọi, giữ nguyên đầu ra vùng. Các helper danh sách kiểm tra đối số và lỗi cấp phát. [Kiểm tra khoảng](../include/mm.h#L103) · [Ánh xạ dải](../src/mm64.c#L292) · [Helper danh sách](../src/mm64.c#L599) |
-| Cấp frame và chọn không gian | `alloc_pages_range()` dùng `MEMPHY_get_freefp()` và chuyển danh sách frame cho bên gọi khi thành công. `vm_map_ram()` chọn `caller->mm` và `vm_map_kernel()` chọn `caller->krnl->mm`. Hai đường kiểm tra ranh giới trước khi xin frame và trả `(addr_t)-1` khi lỗi. Hoàn tác gọi `MEMPHY_put_freefp()`. Node bị từ chối nằm ở `mm->pending_ram_frames` và được thử trả lại trước lần cấp tiếp theo của `mm` đó. Provider RAM thật và thu hồi lúc kết thúc tiến trình chờ tích hợp. [Trả frame](../src/mm64.c#L361) · [Cấp frame](../src/mm64.c#L377) · [Chọn root](../src/mm64.c#L475) · [Frame chờ trả](../include/os-mm.h#L125) |
-| Sao chép trang | `__swap_cp_page()` kiểm tra thiết bị và FPN, đọc nguyên trang 4 KiB vào bộ đệm rồi mới ghi. Lỗi đọc giữ nguyên trang đích. Lỗi ghi trả `-1` và có thể để trang đích đã thay đổi một phần. Đường swap tích hợp vẫn cần quyết định cách giữ bản hợp lệ và thời điểm đổi PTE. [Sao chép trang](../src/mm64.c#L500) |
+| Cấp frame và chọn không gian | `vm_map_ram()` gọi `alloc_pages_range()` rồi `vmap_page_range()` theo luồng gốc. `vm_map_kernel()` chọn `caller->krnl->mm`. Cả hai kiểm tra dải trước khi cấp frame, trả `0` khi thành công và `(addr_t)-1` khi lỗi. Hàm cấp frame giữ mã `(addr_t)-3000` của bài tập khi hết frame và hoàn tác thành công. Khi hoàn tác, M3 thử trả từng frame bằng `MEMPHY_put_freefp()` rồi giải phóng danh sách tạm. MEMPHY quản lý các frame mà nó chưa trả được. [Cấp frame](src/mm64.c#L403) · [Ánh xạ RAM](src/mm64.c#L495) |
+| Sao chép trang | `__swap_cp_page()` kiểm tra giới hạn hai frame rồi đọc và ghi từng byte theo vòng lặp gốc. Hàm trả `-1` ngay khi đọc hoặc ghi lỗi. Bên gọi phải giữ trang đích ngoài bảng trang nếu mới sao chép được một phần. [Sao chép trang](src/mm64.c#L540) |
 | Dump và MAP_OP | `print_pgtbl()` chỉ đọc cây thưa đã cấp, lọc theo các trang giao khoảng byte `[start,end)`, in VA canonical và PTE thô theo thứ tự tăng dần. Cặp `(0, (addr_t)-1)` in toàn bộ kể cả trang cuối. `vmap_pgd_memset()` trả `-1` trong khi `SYSMEM_MAP_OP` chưa có hợp đồng tác vụ. Handler hiện vẫn bỏ qua kết quả này. [Dump](../src/mm64.c#L705) · [MAP_OP ở M3](../src/mm64.c#L262) · [Handler](../src/sys_mem.c#L49) |
 
 ## Kiểm thử đã chạy
 
-**Môi trường** — Ubuntu trong WSL, GCC 13.3.0. Cả bốn ca đạt ở bản `-Wall -Wextra -Werror` và bản thêm AddressSanitizer và UndefinedBehaviorSanitizer. Hai ca khởi tạo và ánh xạ dùng GNU ld `--wrap=malloc,--wrap=free` để ép lỗi cấp phát và kiểm tra hoàn tác. Các ca chạy độc lập, dùng bộ giả lập MEMPHY khi cần.
+**Môi trường** — Ubuntu trong WSL và GCC. Cả bốn ca độc lập đạt ở bản `-Wall -Wextra -Werror` và bản thêm AddressSanitizer và UndefinedBehaviorSanitizer. Một ca riêng ghép M3 với MEMPHY trên worktree M2. Yêu cầu hai trang trên thiết bị một frame đã hoàn tác đúng, rồi yêu cầu một trang map thành công vào frame 0.
 
 | Ca | Kết quả | Phần đã quan sát |
 | --- | --- | --- |
 | `test_ranges` | Đạt cả hai bản | Khoảng tách rời, chạm biên, rỗng, bao chứa và đầu mút đảo ngược. [Nguồn](../tests/m3/test_ranges.c#L7) |
 | `test_walk_to_pte` | Đạt cả hai bản | Hình học 4 KiB và năm cấp, giới hạn PGN, địa chỉ cao, địa chỉ không canonical, thiếu liên kết, ô rỗng và tra cứu qua root chỉ định không cấp phát. [Nguồn](../tests/m3/test_walk_to_pte.c#L36) |
-| `test_init_mm` | Đạt cả hai bản | Root riêng của tiến trình và kernel, lỗi cấp PGD/VMA, ghi/xóa PTE, giữ các bit cao, frame 0 và biên 13 bit, lỗi cấp từng bảng con, dải vượt biên PT và hoàn tác. [Nguồn](../tests/m3/test_init_mm.c#L342) |
-| `test_m3_mapping` | Đạt cả hai bản | Cấp frame, hoàn tác, thử trả frame chờ, chọn user/kernel root, từ chối VA sai canonical trước khi cấp frame, mã hóa swap, lỗi I/O sao chép, dump và helper danh sách. [Nguồn](../tests/m3/test_m3_mapping.c#L572) |
+| `test_init_mm` | Đạt cả hai bản | Root riêng của tiến trình và kernel, lỗi cấp VMA, PGD hoặc node vùng đầu tiên, ghi/xóa PTE, biên FPN và hoàn tác qua biên PT. [Nguồn](tests/m3/test_init_mm.c#L350) |
+| `test_m3_mapping` | Đạt cả hai bản | Cấp frame, hết frame, lỗi trả frame, hoàn tác, chọn user/kernel root, mã hóa swap, lỗi I/O sao chép, dump và helper danh sách. [Nguồn](tests/m3/test_m3_mapping.c#L567) |
 
 Chạy lại từ thư mục gốc của kho trong Bash trên WSL. Các tệp thực thi nằm trong thư mục tạm.
 
@@ -74,7 +74,7 @@ done
 
 ### M3 · bảng trang và hợp đồng
 
-- [ ] Chốt teardown theo cây thưa, tuổi thọ root kernel, cách thu hồi frame đã map và `pending_ram_frames` trước khi hủy `mm`. Thống nhất thứ tự lock cho vòng đời PCB, cây trang và thiết bị trước khi thử nhiều CPU. [Khởi tạo root](../src/mm64.c#L532) · [Frame chờ](../src/mm64.c#L361) · [Kết thúc PCB](../src/os.c#L80)
+- [ ] Chốt teardown theo cây thưa, tuổi thọ root kernel và cách thu hồi frame đã map trước khi hủy `mm`. Phối hợp M2 xử lý frame trả lỗi. Thống nhất thứ tự lock cho vòng đời PCB, cây trang và thiết bị trước khi thử nhiều CPU. [Khởi tạo root](src/mm64.c#L569) · [Kết thúc PCB](src/os.c#L80)
 - [ ] Chốt và kiểm chứng miền user/kernel, PGN canonical, chiều rộng FPN, chu trình resident ↔ swapped và ý nghĩa `SYSMEM_MAP_OP` trước khi nối hệ thống. Đối chiếu chữ ký dự phòng 32-bit và yêu cầu học phần trước khi lên kế hoạch kiểm tra chế độ đó. [Format PTE](../include/mm.h#L23) · [Canonical](../src/mm64.c#L103) · [MAP_OP](../src/mm64.c#L262) · [Nhánh 32-bit](../src/mm.c#L20)
 
 ### M4 · syscall, libmem và quyền truy cập
@@ -88,12 +88,46 @@ done
 
 Khi các điều kiện hoàn tất, chạy lại build OS, kiểm tra dispatch đơn CPU, fixture RAM đủ và thiếu, hai PCB dùng cùng VA với hai frame khác nhau và cùng kernel root, rồi mới thử nhiều CPU và DMA. `./os os_syscall_list` chỉ dùng làm smoke test dispatcher sau khi xử lý toán hạng còn thiếu ở `sc1`. `./os os_1_singleCPU_mlq_paging` và các ca RAM nhỏ cần kiểm tra giá trị byte, PTE và frame. Trace tham chiếu phục vụ đối chiếu hành vi. [Ma trận tích hợp](m3/codex_context/05_INPUT_PROC_OUTPUT_TEST_MATRIX.md) · [sc1](../input/proc/sc1#L2)
 
-## Câu hỏi cần nhóm chốt
+## Câu hỏi cần nhóm chốt khi tích hợp
 
-1. **M1 + M3 + M4** — `os.mm->pgd` là root kernel chính thức hay vẫn duy trì `os.krnl_pgd` làm alias? Ai khởi tạo và hủy kernel root, ai hủy cây user trước `free(proc)`, và syscall giữ PCB sống bằng cách nào khi CPU khác đang kết thúc tiến trình? [Khởi động](../src/os.c#L149) · [Kết thúc](../src/os.c#L80) · [Cấu trúc kernel](../include/common.h#L131)
-2. **M1 + M2 + M3** — Khi `MEMPHY_put_freefp()` liên tục thất bại và `mm` không còn yêu cầu cấp frame nào, ai thu hồi `pending_ram_frames`? Lúc teardown, có chuyển danh sách lỗi sang owner thiết bị không, và lock nào bảo đảm mỗi frame thuộc đúng một danh sách? [Thử trả frame](../src/mm64.c#L361) · [MEMPHY](../src/mm-memphy.c#L154)
-3. **M2 + M3 + M4** — Có giữ FPN 13 bit, tức 8192 frame hoặc 32 MiB địa chỉ RAM có thể mã hóa, hay mở định dạng PTE? `os_0_mlq_paging` khai báo 256 MiB. M2 giới hạn FPN ở biên nào và có phân biệt lỗi thiếu frame với lỗi provider không? [FPN](../include/mm.h#L37) · [Cấu hình 256 MiB](../input/os_0_mlq_paging#L2)
-4. **M2 + M3 + M4** — Các tầng nhận VA canonical 57 bit và `PGN = VA >> 12` thống nhất không? Miền VA user/kernel cụ thể ra sao, ai kiểm tra quyền, và caller phân biệt đầu vào sai với mục chưa map ở tầng nào nếu `pte_get_entry()` trả `0`? [Canonical](../src/mm64.c#L103) · [Getter](../src/mm64.c#L228) · [Lookup từ libmem](../src/libmem.c#L220)
-5. **M2 + M3 + M4** — Ai giữ frame nguồn và đích trong từng bước swap, ai bỏ frame đích bị ghi dở, khi nào cập nhật PTE và FIFO, và thứ tự lock nào bảo vệ lookup lẫn teardown khi nhiều CPU chạy? [Sao chép trang](../src/mm64.c#L500) · [Đường fault](../src/libmem.c#L220)
-6. **M1 + M2 + M3 + M4** — `SYSMEM_MAP_OP` ánh xạ dải vào frame thực, khởi tạo metadata, hay cần loại khỏi dispatcher? API syscall nào báo lỗi? Ở nhánh INC, ai commit `sbrk`, `vm_end`, bảng vùng và địa chỉ trả về sau khi mapping thành công? [MAP_OP hiện tại](../src/mm64.c#L262) · [Dispatcher](../src/sys_mem.c#L49) · [Cấp vùng](../src/libmem.c#L89)
-7. **M1 + M4 + M5** — Mỗi opcode copy/DMA nhận cặp ID vùng nào, offset áp cho nguồn hay đích, và M5 nhận một dải vật lý hay nhiều descriptor? Ai giữ frame trong lúc DMA và báo kết quả cho CPU mô phỏng, kể cả khi có `FREE`? [Wrapper](../src/libmem.c#L460) · [M5 DMA](../src/dma_c_testbench.cpp#L136) · [m2s](../input/proc/m2s#L5)
+1. **M1/M3/M4 — Root kernel và vòng đời PCB**
+
+   Code khởi động gọi `init_mm(os.mm, NULL)`, và M3 ánh xạ trang kernel qua `krnl->mm->pgd`. Code khởi động vẫn cấp phát riêng `os.krnl_pgd`. [Ánh xạ kernel](src/mm64.c#L484) · [Khởi động](src/os.c#L149)
+
+   Trong MM64, bỏ trường `os.krnl_pgd` hay giữ nó làm alias? Ai hủy cây bảng trang user trước `free(proc)` và cây kernel khi OS tắt? Syscall giữ PCB còn hiệu lực bằng cách nào nếu CPU khác đang kết thúc tiến trình? [Kết thúc tiến trình](src/os.c#L80) · [Xử lý syscall](src/sys_mem.c#L25)
+
+2. **M1/M2/M3 — Frame chờ trả**
+
+   M3 thử trả từng frame khi hoàn tác và báo lỗi nếu có lần trả thất bại. Bản M2 theo dõi các frame đã cấp trên danh sách used của thiết bị. [Hoàn tác trong M3](src/mm64.c#L380)
+
+   Bên gọi xử lý thế nào khi MEMPHY từ chối trả frame? Ai kiểm tra hoặc thu hồi frame đó khi teardown, và lock nào bảo vệ quyền sở hữu trong lúc xử lý? [Trả frame trong MEMPHY](src/mm-memphy.c#L186)
+
+3. **M2/M3/M4 — Giới hạn frame vật lý**
+
+   PTE hiện mã hóa FPN `0–8191`, tương ứng 32 MiB RAM với frame 4 KiB. Cấu hình 256 MiB cần FPN 16 bit để dùng hết số frame. [Định dạng PTE](include/mm.h#L37) · [Cấu hình 256 MiB](input/os_0_mlq_paging#L2)
+
+   M2 giới hạn RAM dùng được ở 8192 frame, hay M3 mở rộng trường FPN và M4 cập nhật phần giải mã? Bên cấp frame có cần phân biệt hết frame với các lỗi cấp phát khác không? [Cấp frame trong MEMPHY](src/mm-memphy.c#L154)
+
+4. **M2/M3/M4 — Kiểm tra địa chỉ ảo và quyền truy cập**
+
+   M3 dùng VA canonical 57 bit và `PGN = VA >> 12`. `pte_get_entry()` trả `0` cho cả đầu vào sai lẫn trang chưa map. [Địa chỉ canonical](src/mm64.c#L103) · [Tra PTE](src/mm64.c#L228)
+
+   Dải VA nào dành cho user và kernel? Tầng nào kiểm tra địa chỉ, chọn root và xác thực quyền trước khi tra PTE? Các bên gọi MM64 đã truyền đủ độ rộng `addr_t` cho VA và PGN trên đường này chưa? [Bên gọi tra PTE](src/libmem.c#L220)
+
+5. **M2/M3/M4 — Quyền sở hữu frame và cập nhật khi swap**
+
+   Hàm sao chép của M3 báo lỗi I/O. Wrapper swap hiện bỏ qua kết quả đó. [Sao chép trang](src/mm64.c#L500) · [Wrapper swap](src/mm-vm.c#L49)
+
+   Ai chọn thiết bị và slot swap, giữ cả hai frame trong lúc sao chép và thu hồi frame đích nếu ghi dở? Ai cập nhật PTE và FIFO sau khi sao chép thành công? Thứ tự lock nào bảo vệ các bước đó khi có tra cứu hoặc teardown đồng thời? [Xử lý page fault](src/libmem.c#L220)
+
+6. **M1/M2/M3/M4 — Mở rộng VMA và `SYSMEM_MAP_OP`**
+
+   `OVERLAP()` dùng khoảng nửa mở. `vm_map_ram()` map dải trang từ VA đã căn trang, với số trang dương và toàn bộ dải nằm trong `[astart, aend)`. Khi thành công, hàm trả `0` và điền `ret_rg`. Khi lỗi, hàm trả `(addr_t)-1` và giữ nguyên `ret_rg`. [Kiểm tra khoảng](include/mm.h#L110) · [Ánh xạ RAM](src/mm64.c#L441)
+
+   Nhóm có chốt `sbrk` và `inc_sz` theo byte, còn `vm_end` là cận cuối vùng đã map và được căn trang không? Luồng đề xuất là `inc_vma_limit()` kiểm tra cận mới và cập nhật VMA sau khi map, syscall chuyển tiếp kết quả, rồi `__alloc()` ghi bảng vùng và trả địa chỉ khi thành công. `SYSMEM_MAP_OP` nên thực hiện ánh xạ, khởi tạo metadata hay trả lỗi thao tác chưa được hỗ trợ? [Kiểm tra và mở rộng VMA](src/mm-vm.c#L89) · [Điều phối syscall](src/sys_mem.c#L49) · [Cấp vùng](src/libmem.c#L103)
+
+7. **M1/M4/M5 — Hợp đồng copy và DMA**
+
+   Testbench M5 nhận một địa chỉ nguồn, một địa chỉ đích và một độ dài mỗi lần gọi. Các wrapper copy và DMA phía OS vẫn là stub. [Wrapper phía OS](src/libmem.c#L467) · [Hàm DMA của M5](src/dma_c_testbench.cpp#L136)
+
+   Mỗi opcode nhận ID vùng nào và offset áp cho đầu nào? Nếu dải địa chỉ trải qua nhiều frame vật lý không liền nhau, M4 tách thành nhiều lần gọi hay M5 nhận danh sách descriptor? Ai giữ frame nếu có `FREE` trong lúc DMA, và ai báo thành công hoặc lỗi về CPU mô phỏng? [Lệnh mẫu](input/proc/m2s#L5)

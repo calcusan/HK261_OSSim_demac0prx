@@ -148,8 +148,10 @@ int main(void)
   assert(read_pte_slot(&mm, too_large) == NULL);
   assert(pte_get_entry(&mm, too_large, &caller) == 0);
 
+  free(mm.mmap->vm_freerg_list);
   free(mm.mmap);
   free(mm.pgd);
+  free(other_mm.mmap->vm_freerg_list);
   free(other_mm.mmap);
   free(other_mm.pgd);
 

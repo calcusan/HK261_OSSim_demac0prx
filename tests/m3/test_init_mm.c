@@ -70,7 +70,6 @@ static void check_empty_metadata(const struct mm_struct *mm)
   assert(mm->pt == NULL);
   assert(mm->fifo_pgn == NULL);
   assert(mm->kcpooltbl == NULL);
-  assert(mm->pending_ram_frames == NULL);
 
   for (int i = 0; i < PAGING_MAX_SYMTBL_SZ; i++) {
     assert(mm->symrgtbl[i].vmaid == 0);
@@ -94,7 +93,10 @@ static void check_initialized_mm(const struct mm_struct *mm)
   assert(vma->vm_end == 0);
   assert(vma->sbrk == 0);
   assert(vma->vm_mm == mm);
-  assert(vma->vm_freerg_list == NULL);
+  assert(vma->vm_freerg_list != NULL);
+  assert(vma->vm_freerg_list->rg_start == vma->vm_start);
+  assert(vma->vm_freerg_list->rg_end == vma->vm_end);
+  assert(vma->vm_freerg_list->rg_next == NULL);
   assert(vma->vm_next == NULL);
 }
 
@@ -107,6 +109,12 @@ static void free_test_tables(addr_t *table, int level)
     }
   }
   free(table);
+}
+
+static void free_test_vma(struct vm_area_struct *vma)
+{
+  free(vma->vm_freerg_list);
+  free(vma);
 }
 
 static void test_pte_writes(void)
@@ -183,8 +191,8 @@ static void test_pte_writes(void)
 
   free_test_tables(mm.pgd, 0);
   free_test_tables(other_mm.pgd, 0);
-  free(mm.mmap);
-  free(other_mm.mmap);
+  free_test_vma(mm.mmap);
+  free_test_vma(other_mm.mmap);
   assert(live_allocations == 0);
 }
 
@@ -240,7 +248,7 @@ static void test_resident_ptes(void)
   assert(pte_get_entry(&mm, pgn, NULL) == pte);
 
   free_test_tables(mm.pgd, 0);
-  free(mm.mmap);
+  free_test_vma(mm.mmap);
   assert(live_allocations == 0);
 }
 
@@ -334,8 +342,8 @@ static void test_page_ranges(void)
 
   free_test_tables(mm.pgd, 0);
   free_test_tables(kernel_mm.pgd, 0);
-  free(mm.mmap);
-  free(kernel_mm.mmap);
+  free_test_vma(mm.mmap);
+  free_test_vma(kernel_mm.mmap);
   assert(live_allocations == 0);
 }
 
@@ -355,12 +363,12 @@ int main(void)
   check_initialized_mm(process.mm);
   assert(kernel_mm.pgd != process_mm.pgd);
   assert(kernel_mm.mmap != process_mm.mmap);
-  assert(live_allocations == 4);
+  assert(live_allocations == 6);
 
   /* The test owns the two empty roots and VMAs. */
-  free(kernel_mm.mmap);
+  free_test_vma(kernel_mm.mmap);
   free(kernel_mm.pgd);
-  free(process_mm.mmap);
+  free_test_vma(process_mm.mmap);
   free(process_mm.pgd);
   assert(live_allocations == 0);
 
@@ -368,7 +376,7 @@ int main(void)
   assert(result == -1);
   assert(live_allocations == 0);
 
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 3; i++) {
     struct mm_struct failed_mm;
     allocations_before_failure = i;
     result = init_mm(&failed_mm, NULL);
@@ -379,7 +387,7 @@ int main(void)
     assert(live_allocations == 0);
   }
 
-  puts("init_mm: passed process and kernel initialization, NULL input, and both allocation failures");
+  puts("init_mm: passed process and kernel initialization, NULL input, and all three allocation failures");
   test_pte_writes();
   puts("pte_set_entry: passed write/readback, branch reuse, clearing, and all four allocation failures");
   test_resident_ptes();

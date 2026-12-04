@@ -103,7 +103,7 @@ int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE value)
 {
   assert(mp == write_device && mp != NULL);
   assert(addr < (addr_t)mp->maxsz);
-  assert(read_calls == PAGING64_PAGESZ);
+  assert(read_calls == write_calls + 1);
   if (write_calls++ == fail_write_at)
     return -1;
   mp->storage[addr] = value;
@@ -142,10 +142,10 @@ static void free_test_tables(addr_t *table, int level)
 
 static void destroy_mapping_fixture(struct mapping_fixture *fixture)
 {
-  assert(fixture->process_mm.pending_ram_frames == NULL);
-  assert(fixture->kernel_mm.pending_ram_frames == NULL);
   free_test_tables(fixture->process_mm.pgd, 0);
   free_test_tables(fixture->kernel_mm.pgd, 0);
+  free(fixture->process_mm.mmap->vm_freerg_list);
+  free(fixture->kernel_mm.mmap->vm_freerg_list);
   free(fixture->process_mm.mmap);
   free(fixture->kernel_mm.mmap);
   expected_ram = NULL;
@@ -217,7 +217,7 @@ static void test_alloc_pages_range(void)
 
   supply_frames(numbers, 1);
   frames = &unused;
-  assert(alloc_pages_range(&fixture.process, 2, &frames) == failure);
+  assert(alloc_pages_range(&fixture.process, 2, &frames) == (addr_t)-3000);
   assert(frames == NULL && acquired_frames == 1 && get_calls == 2);
   assert_rolled_back_frames();
   assert(live_allocations == before);
@@ -319,7 +319,7 @@ static void test_vm_map_ram_and_kernel(void)
   destroy_mapping_fixture(&fixture);
 }
 
-static void test_unreturned_frames_retried_before_mapping(void)
+static void test_frame_release_failure(void)
 {
   struct mapping_fixture fixture = {0};
   const struct vm_rg_struct previous = { .vmaid = 7, .rg_start = 10, .rg_end = 20 };
@@ -338,29 +338,20 @@ static void test_unreturned_frames_retried_before_mapping(void)
   assert(acquired_frames == 2 && get_calls == 3);
   assert(put_calls == 2 && successful_puts == 1);
   assert(frame_checked_out[0] == 1 && frame_checked_out[1] == 0);
-  assert(fixture.process_mm.pending_ram_frames == NULL);
-  struct framephy_struct *pending = fixture.kernel_mm.pending_ram_frames;
-  assert(pending != NULL && pending->fpn == 0 && pending->owner == &fixture.kernel_mm);
-  assert(pending->fp_next == NULL && live_allocations == before + 1);
+  assert(live_allocations == before);
   assert(pte_get_entry(&fixture.kernel_mm, start / PAGING64_PAGESZ, &fixture.process) == 0);
   assert_region_unchanged(&region, &previous);
 
   available_frames = 3;
-  assert(vm_map_kernel(&fixture.process, start, end, start, 1, &region) == failure);
-  assert(get_calls == 3 && put_calls == 3 && successful_puts == 1);
-  assert(fixture.kernel_mm.pending_ram_frames == pending);
-  assert(live_allocations == before + 1);
-  assert_region_unchanged(&region, &previous);
-
-  blocked_release = UINT64_MAX;
   assert(vm_map_kernel(&fixture.process, start, end, start, 1, &region) == 0);
-  assert(get_calls == 4 && put_calls == 4 && successful_puts == 2);
-  assert(frame_checked_out[0] == 0 && frame_checked_out[1] == 0 && frame_checked_out[2] == 1);
-  assert(fixture.kernel_mm.pending_ram_frames == NULL);
+  assert(get_calls == 4 && put_calls == 2 && successful_puts == 1);
+  assert(frame_checked_out[0] == 1 && frame_checked_out[1] == 0 && frame_checked_out[2] == 1);
   assert(pte_get_entry(&fixture.kernel_mm, start / PAGING64_PAGESZ, &fixture.process) ==
          (PAGING_PTE_PRESENT_MASK | 7));
   assert(region.rg_start == start && region.rg_end == start + PAGING64_PAGESZ);
   assert(live_allocations == before + 4);
+  blocked_release = UINT64_MAX;
+  assert(MEMPHY_put_freefp(&fixture.ram, 0) == 0);
   destroy_mapping_fixture(&fixture);
 }
 
@@ -368,18 +359,18 @@ static void test_swap_encoding(void)
 {
   addr_t pte = UINT64_MAX;
   const addr_t max_offset = (UINT64_C(1) << 21) - 1;
-  assert(init_pte(&pte, 0, 0, 0, 1, 0, 0) == 0);
+  assert(init_pte(&pte, 1, 0, 0, 1, 0, 0) == 0);
   assert(pte == PAGING_PTE_SWAPPED_MASK);
   assert(init_pte(&pte, 1, 8191, 1, 1, 31, max_offset) == 0);
   addr_t maximum = PAGING_PTE_SWAPPED_MASK | PAGING_PTE_SWPTYP_MASK | PAGING_PTE_SWPOFF_MASK;
   assert(pte == maximum);
   assert(PAGING_PTE_SWPTYP(pte) == 31 && PAGING_PTE_SWP(pte) == max_offset);
-  assert(init_pte(&pte, 0, 0, 0, 1, -1, 0) == -1);
-  assert(init_pte(&pte, 0, 0, 0, 1, 32, 0) == -1);
-  assert(init_pte(&pte, 0, 0, 0, 1, 0, max_offset + 1) == -1);
+  assert(init_pte(&pte, 1, 0, 0, 1, -1, 0) == -1);
+  assert(init_pte(&pte, 1, 0, 0, 1, 32, 0) == -1);
+  assert(init_pte(&pte, 1, 0, 0, 1, 0, max_offset + 1) == -1);
   assert(pte == maximum);
   assert(init_pte(&pte, 0, 0, 0, 0, 0, 0) == 0);
-  assert(pte == 0);
+  assert(pte == maximum);
 
   struct mapping_fixture fixture = {0};
   init_mapping_fixture(&fixture);
@@ -460,13 +451,17 @@ static void test_swap_copy(void)
   reset_copy_counters();
   fail_read_at = 137;
   assert(__swap_cp_page(&src, 1, &dst, 1) == -1);
-  assert(read_calls == 138 && write_calls == 0);
-  assert_filled_with(destination, sizeof(destination), untouched);
+  assert(read_calls == 138 && write_calls == 137);
+  assert(memcmp(source + PAGING64_PAGESZ, destination + PAGING64_PAGESZ, 137) == 0);
+  assert_filled_with(destination, PAGING64_PAGESZ, untouched);
+  assert_filled_with(destination + PAGING64_PAGESZ + 137,
+                     sizeof(destination) - PAGING64_PAGESZ - 137, untouched);
 
+  memset(destination, untouched, sizeof(destination));
   reset_copy_counters();
   fail_write_at = 137;
   assert(__swap_cp_page(&src, 1, &dst, 1) == -1);
-  assert(read_calls == PAGING64_PAGESZ && write_calls == 138);
+  assert(read_calls == 138 && write_calls == 138);
   assert(memcmp(source + PAGING64_PAGESZ, destination + PAGING64_PAGESZ, 137) == 0);
   assert_filled_with(destination, PAGING64_PAGESZ, untouched);
   assert_filled_with(destination + PAGING64_PAGESZ + 137,
@@ -573,8 +568,8 @@ int main(void)
 {
   test_alloc_pages_range();
   test_vm_map_ram_and_kernel();
-  test_unreturned_frames_retried_before_mapping();
-  puts("M3 RAM mapping: frame acquisition, rollback, retention, and root selection passed");
+  test_frame_release_failure();
+  puts("M3 RAM mapping: frame acquisition, rollback, release failures, and root selection passed");
   test_swap_encoding();
   test_swap_copy();
   puts("M3 swap: PTE encoding, page copying, and I/O failure conditions passed");
