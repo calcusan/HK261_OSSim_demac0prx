@@ -16,6 +16,8 @@
 #include "mm64.h"
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
+#include <stdlib.h>
 
 #if defined(MM64)
 
@@ -32,37 +34,42 @@ int init_pte(addr_t *pte,
 {
   if (pte == NULL)
     return -1;
-  if (pre == 0)
-    return 0;
 
-  addr_t value = 0;
-  if (swp == 0) { // Non swap ~ page online
-    addr_t max_fpn = PAGING_PTE_FPN_MASK >> PAGING_PTE_FPN_LOBIT;
-    if (fpn > max_fpn)
-      return -1;
+  if (pre != 0) {
+    addr_t value = 0;
+    if (swp == 0) { // Non swap ~ page online
+      addr_t max_fpn = PAGING_PTE_FPN_MASK >> PAGING_PTE_FPN_LOBIT;
+      if (fpn > max_fpn)
+        return -1;  // Invalid setting
 
-    /* Valid setting with FPN */
-    SETBIT(value, PAGING_PTE_PRESENT_MASK);
-    SETVAL(value, fpn, PAGING_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
-    if (drt != 0)
-      SETBIT(value, PAGING_PTE_DIRTY_MASK);
-  } else { // page swapped
-    addr_t max_swap_type = PAGING_PTE_SWPTYP_MASK >> PAGING_PTE_SWPTYP_LOBIT;
-    addr_t max_swap_offset = PAGING_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT;
-    if (swptyp < 0 || (addr_t)swptyp > max_swap_type || swpoff > max_swap_offset)
-      return -1;
+      /* Valid setting with FPN */
+      SETBIT(value, PAGING_PTE_PRESENT_MASK);
+      SETVAL(value, fpn, PAGING_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+      if (drt != 0)
+        SETBIT(value, PAGING_PTE_DIRTY_MASK);
+    }
+    else
+    { // page swapped
+      addr_t max_swap_type = PAGING_PTE_SWPTYP_MASK >> PAGING_PTE_SWPTYP_LOBIT;
+      addr_t max_swap_offset = PAGING_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT;
+      if (swptyp < 0 || (addr_t)swptyp > max_swap_type || swpoff > max_swap_offset)
+        return -1;
 
-    SETBIT(value, PAGING_PTE_SWAPPED_MASK);
-    SETVAL(value, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
-    SETVAL(value, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+      SETBIT(value, PAGING_PTE_PRESENT_MASK);
+      SETBIT(value, PAGING_PTE_SWAPPED_MASK);
+      SETVAL(value, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
+      SETVAL(value, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+    }
+    *pte = value;
   }
 
-  *pte = value;
   return 0;
 }
 
 
 /*
+ * get_pd_from_pagenum - Parse address to 5 page directory level
+ * @pgn   : pagenumer
  * @pgd   : page global directory
  * @p4d   : page level directory
  * @pud   : page upper directory
@@ -71,8 +78,8 @@ int init_pte(addr_t *pte,
  */
 int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
-  if (pgd == NULL || p4d == NULL || pud == NULL || pmd == NULL || pt == NULL)
-    return -1;
+	if (pgd == NULL || p4d == NULL || pud == NULL || pmd == NULL || pt == NULL)
+		return -1;
 
 	/* Extract page direactories */
 	*pgd = (addr&PAGING64_ADDR_PGD_MASK)>>PAGING64_ADDR_PGD_LOBIT;
@@ -81,9 +88,9 @@ int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr
 	*pmd = (addr&PAGING64_ADDR_PMD_MASK)>>PAGING64_ADDR_PMD_LOBIT;
 	*pt = (addr&PAGING64_ADDR_PT_MASK)>>PAGING64_ADDR_PT_LOBIT;
 
-  /* TODO: implement the page direactories mapping */
+	/* TODO: implement the page direactories mapping */
 
-  return 0;
+	return 0;
 }
 
 /*
@@ -97,11 +104,11 @@ int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr
  */
 int get_pd_from_pagenum(addr_t pgn, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
-  if (pgn > (UINT64_MAX >> PAGING64_ADDR_PT_SHIFT))
-    return -1;
+	if (pgn > (UINT64_MAX >> PAGING64_ADDR_PT_SHIFT))
+		return -1;
 
-  /* Shift the address to get page num and perform the mapping*/
-  return get_pd_from_address(pgn << PAGING64_ADDR_PT_SHIFT,
+	/* Shift the address to get page num and perform the mapping*/
+	return get_pd_from_address(pgn << PAGING64_ADDR_PT_SHIFT,
                          pgd,p4d,pud,pmd,pt);
 }
 
@@ -194,6 +201,7 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
 
 /*
  * pte_set_swap - Set PTE entry for swapped page
+ * @pte    : target page table entry (PTE)
  * @swptyp : swap type
  * @swpoff : swap offset
  */
@@ -205,13 +213,16 @@ int pte_set_swap(struct pcb_t *caller, addr_t pgn, int swptyp, addr_t swpoff)
   addr_t value;
   if (init_pte(&value, 1, 0, 0, 1, swptyp, swpoff) != 0)
     return -1;
+  CLRBIT(value, PAGING_PTE_PRESENT_MASK);
 
+  /* Get value from the system */
   /* TODO Perform multi-level page mapping */
   return pte_set_entry(caller->mm, pgn, value, caller);
 }
 
 /*
  * pte_set_fpn - Set PTE entry for on-line page
+ * @pte   : target page table entry (PTE)
  * @fpn   : frame page number (FPN)
  * @caller: caller
  */
@@ -221,12 +232,14 @@ int pte_set_fpn(struct mm_struct *mm, addr_t pgn, addr_t fpn, struct pcb_t *call
   if (init_pte(&value, 1, fpn, 0, 0, 0, 0) != 0)
     return -1;
 
+  /* Get value from the system */
   /* TODO Perform multi-level page mapping */
   return pte_set_entry(mm, pgn, value, caller);
 }
 
 
 /* Get PTE page table entry
+ * @caller : caller
  * @pgn    : page number
  * @caller: caller
  * @ret    : page table entry
@@ -235,6 +248,7 @@ addr_t pte_get_entry(struct mm_struct *mm, addr_t pgn, struct pcb_t *caller)
 {
   (void)caller;
 
+  /* Get value from the system */
   /* TODO Perform multi-level page mapping */
   struct pte_walk_result result;
   if (walk_to_pte(mm, pgn, 0, &result) != 0 || result.pte == NULL)
@@ -252,6 +266,7 @@ int pte_set_entry(struct mm_struct *mm, addr_t pgn, uint64_t pte_val, struct pcb
 {
   (void)caller;
 
+  /* Get value from the system */
   /* TODO Perform multi-level page mapping */
   struct pte_walk_result result;
   if (walk_to_pte(mm, pgn, pte_val != 0, &result) != 0)
@@ -279,7 +294,7 @@ int vmap_pgd_memset(struct pcb_t *caller,           // process call
   (void)caller;
   (void)addr;
   (void)pgnum;
-  return -1;
+  return 0;
 }
 
 static int page_range_end(addr_t start, int pages, addr_t *end)
@@ -313,12 +328,6 @@ static addr_t map_page_range(struct mm_struct *mm, addr_t addr, int pgnum,
 
   addr_t first_pgn = addr >> PAGING64_ADDR_PT_SHIFT;
   int mapped;
-  /* TODO map range of frame to address space
-   *      [addr to addr + pgnum*PAGING_PAGESZ
-   *      in page table caller->krnl->mm->pgd,
-   *                    caller->krnl->mm->pud...
-   *                    ...
-   */
   for (mapped = 0; mapped < pgnum; mapped++) {
     addr_t value;
     if (frames == NULL || init_pte(&value, 1, frames->fpn, 0, 0, 0, 0) != 0)
@@ -347,17 +356,9 @@ static addr_t map_page_range(struct mm_struct *mm, addr_t addr, int pgnum,
   }
 
   free(pages);
-  /* TODO: update the rg_end and rg_start of ret_rg
-  //ret_rg->rg_end =  ....
-  //ret_rg->rg_start = ...
-  //ret_rg->vmaid = ...
-  */
+
   ret_rg->rg_start = addr;
   ret_rg->rg_end = end;
-
-  /* Tracking for later page replacement activities (if needed)
-   * Enqueue new usage page */
-  //enlist_pgn_node(&caller->krnl->mm->fifo_pgn, pgn64 + pgit);
 
   return 0;
 }
@@ -370,11 +371,33 @@ addr_t vmap_page_range(struct pcb_t *caller,           // process call
                     int pgnum,                      // num of mapping page
                     struct framephy_struct *frames, // list of the mapped frames
                     struct vm_rg_struct *ret_rg)    // return mapped region, the real mapped fp
-{
+{                                                   // no guarantee all given pages are mapped
+//struct framephy_struct *fpit;
+//int pgit = 0;
+//addr_t pgn;
+
+  /* TODO: update the rg_end and rg_start of ret_rg
+  //ret_rg->rg_end =  ....
+  //ret_rg->rg_start = ...
+  //ret_rg->vmaid = ...
+  */
+
+  /* TODO map range of frame to address space
+   *      [addr to addr + pgnum*PAGING_PAGESZ
+   *      in page table caller->krnl->mm->pgd,
+   *                    caller->krnl->mm->pud...
+   *                    ...
+   */
   if (caller == NULL)
     return (addr_t)-1;
 
-  return map_page_range(caller->mm, addr, pgnum, frames, ret_rg);
+  addr_t result = map_page_range(caller->mm, addr, pgnum, frames, ret_rg);
+
+  /* Tracking for later page replacement activities (if needed)
+   * Enqueue new usage page */
+  //enlist_pgn_node(&caller->krnl->mm->fifo_pgn, pgn64 + pgit);
+
+  return result;
 }
 
 static int release_ram_frames(struct memphy_struct *ram, struct framephy_struct *frames)
@@ -402,6 +425,11 @@ enum { RAM_OUT_OF_FRAMES = -3000 };
 
 addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_struct **frm_lst)
 {
+  //addr_t fpn;
+  //int pgit;
+  //struct framephy_struct *newfp_str = NULL;
+  //struct framephy_struct **cur = frm_lst;
+
   if (frm_lst == NULL)
     return (addr_t)-1;
   *frm_lst = NULL;
@@ -425,6 +453,7 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
 
     addr_t fpn = (addr_t)-1;
     if (MEMPHY_get_freefp(ram, &fpn) != 0) {
+      /* Out of memory */
       // TODO: ERROR CODE of obtaining somes but not enough frames
       error = RAM_OUT_OF_FRAMES;
       free(frame);
@@ -540,6 +569,8 @@ addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t ma
 int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
                    struct memphy_struct *mpdst, addr_t dstfpn)
 {
+  int cellidx;
+  addr_t addrsrc, addrdst;
   if (mpsrc == NULL || mpdst == NULL ||
       mpsrc->storage == NULL || mpdst->storage == NULL ||
       mpsrc->maxsz < PAGING64_PAGESZ || mpdst->maxsz < PAGING64_PAGESZ)
@@ -548,9 +579,18 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
       dstfpn >= (addr_t)(mpdst->maxsz / PAGING64_PAGESZ))
     return -1;
 
-  for (int cellidx = 0; cellidx < PAGING64_PAGESZ; cellidx++) {
-    addr_t addrsrc = srcfpn * PAGING64_PAGESZ + cellidx;
-    addr_t addrdst = dstfpn * PAGING64_PAGESZ + cellidx;
+#ifdef MM64
+  for (cellidx = 0; cellidx < PAGING64_PAGESZ; cellidx++)
+  {
+    addrsrc = srcfpn * PAGING64_PAGESZ + cellidx;
+    addrdst = dstfpn * PAGING64_PAGESZ + cellidx;
+#else
+  for (cellidx = 0; cellidx < PAGING64_PAGESZ; cellidx++)
+  {
+    addrsrc = srcfpn * PAGING64_PAGESZ + cellidx;
+    addrdst = dstfpn * PAGING64_PAGESZ + cellidx;
+#endif
+
     BYTE data;
     if (MEMPHY_read(mpsrc, addrsrc, &data) != 0)
       return -1;
@@ -781,6 +821,9 @@ static void print_pgtbl_level(const addr_t *table, int level, addr_t prefix,
 
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 {
+//addr_t pgn = ...
+//addr_t pgit = ...
+//struct mm_struct *mm = ...
   /* TODO traverse the page map and dump the page directory entries */
   if (caller == NULL || caller->mm == NULL || caller->mm->pgd == NULL ||
       end < start)

@@ -3,7 +3,7 @@
 | Thông tin | Giá trị |
 | --- | --- |
 | Cập nhật | 04-12-2026 (Asia/Saigon) |
-| Nhánh và phiên bản gốc | `M3-VMM-MLP-MMU-implimentation` · mã bài tập `8168633` · working tree dựa trên `4aaf9e5` |
+| Nhánh và phiên bản gốc | `M3-VMM-MLP-MMU-implimentation` · mã bài tập `8168633` · working tree dựa trên `8665713` |
 | Trạng thái | Giai đoạn 1 · M3 đã qua kiểm thử độc lập · build OS còn vướng phụ thuộc Verilator |
 | Phạm vi | `src/mm64.c`, `include/mm.h`, `include/mm64.h`, `include/os-mm.h` và bốn ca `tests/m3/` |
 | Tài liệu liên quan | [Bản tiếng Anh](TODO_EN.md) |
@@ -14,11 +14,11 @@
 | --- | --- |
 | Cấu hình và hình học | `os-mm.h` nạp `os-cfg.h` trước khi chọn `addr_t` và layout `mm_struct`, kể cả khi được include đầu tiên như trong `sys_mem.c`. MM64 dùng `uint64_t`, trang 4096 byte, offset bit 11–0 và năm chỉ số 9 bit. `get_pd_from_address()` tách bit. `get_pd_from_pagenum()` kiểm tra tràn khi chuyển PGN thành địa chỉ byte. Walk PTE và ánh xạ dải yêu cầu VA canonical 57 bit, với bit 63–57 lặp bit 56. PGN ở đường walk là `VA >> 12` trên VA đã canonical. [Kiểu địa chỉ](../include/os-mm.h#L14) · [Mask offset](../include/mm64.h#L56) · [Tách chỉ số](../src/mm64.c#L69) · [Kiểm tra canonical](../src/mm64.c#L103) · [Walk](../src/mm64.c#L156) |
 | Root và bảng thưa | `init_mm()` tạo PGD rỗng 512 mục, VMA0 và node vùng trống độ dài 0 theo mã bài tập. Hàm giải phóng các phần đã cấp nếu có lỗi. Cấu trúc `mm_struct` giữ nguyên như bản gốc. Walk chỉ đọc không cấp phát, còn setter chỉ gắn nhánh mới khi đã cấp đủ các bảng. [Kiểu bảng](include/os-mm.h#L101) · [Khởi tạo](src/mm64.c#L569) |
-| PTE | `pte_get_entry()` đọc PTE qua `mm` chỉ định và trả `0` khi thiếu mục hoặc đầu vào sai. `pte_set_entry()` ghi giá trị thô. Ghi `0` xóa mục mà không cấp nhánh mới. `init_pte()` giữ hành vi của mã bài tập khi `pre == 0`, tức giữ nguyên PTE. Khi được yêu cầu mã hóa, PTE RAM hỗ trợ FPN 0–8191 và cờ dirty. PTE swap đặt swapped, xóa present và kiểm tra độ rộng các trường. [Định dạng](include/mm.h#L23) · [Mã hóa](src/mm64.c#L25) |
+| PTE | `pte_get_entry()` đọc PTE qua `mm` chỉ định và trả `0` khi thiếu mục hoặc đầu vào sai. `pte_set_entry()` ghi giá trị thô. Ghi `0` xóa mục mà không cấp nhánh mới. `init_pte()` giữ nguyên PTE khi `pre == 0`. PTE RAM hỗ trợ FPN 0–8191 và cờ `dirty`. Khi mã hóa swap, `init_pte()` đặt cả `present` và `swapped`. `pte_set_swap()` xóa `present` trước khi ghi PTE. Hai hàm giữ quy ước gốc này. [Mã hóa](src/mm64.c#L27) · [Ghi PTE swap](src/mm64.c#L208) |
 | Khoảng và frame mượn | `INCLUDE()` và `OVERLAP()` dùng khoảng byte nửa mở `[start,end)`. `vmap_page_range()` ánh xạ dải căn trang vào `caller->mm` bằng các frame bên gọi cấp, từ chối PTE đã tồn tại và duy trì quyền sở hữu danh sách ở bên gọi. Thành công điền `rg_start/rg_end`. Khi thiếu frame, gặp trang đã map hoặc lỗi cấp nhánh, hàm hoàn tác PTE và bảng mới của lần gọi, giữ nguyên đầu ra vùng. Các helper danh sách kiểm tra đối số và lỗi cấp phát. [Kiểm tra khoảng](../include/mm.h#L103) · [Ánh xạ dải](../src/mm64.c#L292) · [Helper danh sách](../src/mm64.c#L599) |
 | Cấp frame và chọn không gian | `vm_map_ram()` gọi `alloc_pages_range()` rồi `vmap_page_range()` theo luồng gốc. `vm_map_kernel()` chọn `caller->krnl->mm`. Cả hai kiểm tra dải trước khi cấp frame, trả `0` khi thành công và `(addr_t)-1` khi lỗi. Hàm cấp frame giữ mã `(addr_t)-3000` của bài tập khi hết frame và hoàn tác thành công. Khi hoàn tác, M3 thử trả từng frame bằng `MEMPHY_put_freefp()` rồi giải phóng danh sách tạm. MEMPHY quản lý các frame mà nó chưa trả được. [Cấp frame](src/mm64.c#L403) · [Ánh xạ RAM](src/mm64.c#L495) |
 | Sao chép trang | `__swap_cp_page()` kiểm tra giới hạn hai frame rồi đọc và ghi từng byte theo vòng lặp gốc. Hàm trả `-1` ngay khi đọc hoặc ghi lỗi. Bên gọi phải giữ trang đích ngoài bảng trang nếu mới sao chép được một phần. [Sao chép trang](src/mm64.c#L540) |
-| Dump và MAP_OP | `print_pgtbl()` chỉ đọc cây thưa đã cấp, lọc theo các trang giao khoảng byte `[start,end)`, in VA canonical và PTE thô theo thứ tự tăng dần. Cặp `(0, (addr_t)-1)` in toàn bộ kể cả trang cuối. `vmap_pgd_memset()` trả `-1` trong khi `SYSMEM_MAP_OP` chưa có hợp đồng tác vụ. Handler hiện vẫn bỏ qua kết quả này. [Dump](../src/mm64.c#L705) · [MAP_OP ở M3](../src/mm64.c#L262) · [Handler](../src/sys_mem.c#L49) |
+| Dump và MAP_OP | `print_pgtbl()` chỉ đọc cây thưa đã cấp, lọc theo các trang giao khoảng byte `[start,end)`, in VA canonical và PTE thô theo thứ tự tăng dần. Cặp `(0, (addr_t)-1)` in toàn bộ kể cả trang cuối. `vmap_pgd_memset()` giữ hành vi gốc của hàm mẫu, trả `0` và chưa thực hiện ánh xạ. [Dump](src/mm64.c#L822) · [MAP_OP ở M3](src/mm64.c#L284) · [Handler](src/sys_mem.c#L49) |
 
 ## Kiểm thử đã chạy
 
@@ -79,7 +79,7 @@ done
 
 ### M4 · syscall, libmem và quyền truy cập
 
-- [ ] Phối hợp M1 tra PID thành PCB sống trong `__sys_memmap()`, kiểm tra quyền, chọn root và chuyển lỗi `MAP/INC/SWP/I/O`. Bảo đảm `liballoc` chỉ đổi bảng vùng sau khi tăng VMA thành công. Xử lý trạng thái `-1` hiện tại của MAP_OP cho đến khi có hợp đồng thống nhất. [Handler](../src/sys_mem.c#L25) · [Liballoc](../src/libmem.c#L70)
+- [ ] Phối hợp M1 tra PID thành PCB sống trong `__sys_memmap()`, kiểm tra quyền, chọn root và chuyển lỗi `MAP/INC/SWP/I/O`. Bảo đảm `liballoc` chỉ đổi bảng vùng sau khi tăng VMA thành công. Chốt ý nghĩa MAP_OP trước khi dùng mã trả về như kết quả ánh xạ. [Handler](src/sys_mem.c#L25) · [Liballoc](src/libmem.c#L70)
 - [ ] Dùng kiểu đủ rộng cho VA/PGN/FPN, tính số trang theo MM64, kiểm tra ID và offset, nối I/O byte và hoàn thành copy user/kernel. Thay dọn frame kiểu mảng PGD phẳng trước khi dùng teardown thật. Kiểm tra thao tác đọc/ghi `p0s` với vùng hợp lệ và từ chối ID 2, 3 chưa cấp. Kiểm tra phép ghi offset 1000 ngoài vùng 100 byte trong `m0s`. [Đọc/ghi](../src/libmem.c#L220) · [Dọn frame cũ](../src/libmem.c#L579) · [p0s](../input/proc/p0s#L6) · [m0s](../input/proc/m0s#L5)
 
 ### M5 · DMA và Verilator

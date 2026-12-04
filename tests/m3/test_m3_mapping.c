@@ -360,17 +360,18 @@ static void test_swap_encoding(void)
   addr_t pte = UINT64_MAX;
   const addr_t max_offset = (UINT64_C(1) << 21) - 1;
   assert(init_pte(&pte, 1, 0, 0, 1, 0, 0) == 0);
-  assert(pte == PAGING_PTE_SWAPPED_MASK);
+  assert(pte == (PAGING_PTE_PRESENT_MASK | PAGING_PTE_SWAPPED_MASK));
   assert(init_pte(&pte, 1, 8191, 1, 1, 31, max_offset) == 0);
   addr_t maximum = PAGING_PTE_SWAPPED_MASK | PAGING_PTE_SWPTYP_MASK | PAGING_PTE_SWPOFF_MASK;
-  assert(pte == maximum);
+  addr_t initialized = maximum | PAGING_PTE_PRESENT_MASK;
+  assert(pte == initialized);
   assert(PAGING_PTE_SWPTYP(pte) == 31 && PAGING_PTE_SWP(pte) == max_offset);
   assert(init_pte(&pte, 1, 0, 0, 1, -1, 0) == -1);
   assert(init_pte(&pte, 1, 0, 0, 1, 32, 0) == -1);
   assert(init_pte(&pte, 1, 0, 0, 1, 0, max_offset + 1) == -1);
-  assert(pte == maximum);
+  assert(pte == initialized);
   assert(init_pte(&pte, 0, 0, 0, 0, 0, 0) == 0);
-  assert(pte == maximum);
+  assert(pte == initialized);
 
   struct mapping_fixture fixture = {0};
   init_mapping_fixture(&fixture);
