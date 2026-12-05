@@ -38,6 +38,15 @@ static struct krnl_t os;
 #ifdef MM_PAGING
 static unsigned long memramsz;
 static unsigned long memswpsz[PAGING_MAX_MMSWP];
+#define LEGACY_MEMRAM_SIZE (256UL * 1024UL * 1024UL)
+#define LEGACY_MEMSWP_SIZE (16UL * 1024UL * 1024UL)
+
+static void set_default_mem_sizes(void) {
+	memramsz = LEGACY_MEMRAM_SIZE;
+	memswpsz[0] = LEGACY_MEMSWP_SIZE;
+	for (int i = 1; i < PAGING_MAX_MMSWP; i++)
+		memswpsz[i] = 0;
+}
 
 struct mmpaging_ld_args {
 	/* A dispatched argument struct to compact many-fields passing to loader */
@@ -80,8 +89,7 @@ static void * cpu_routine(void * args) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
-			if (proc->krnl != NULL && proc->krnl->running_list != NULL)
-				purgequeue(proc->krnl->running_list, proc);
+			remove_running_proc(proc);
 			if (proc->code != NULL) {
 				free(proc->code->text);
 				free(proc->code);
@@ -215,37 +223,48 @@ static void read_config(const char * path) {
 		exit(1);
 	}
 #ifdef MM_PAGING
-	int sit;
 #ifdef MM_FIXED_MEMSZ
 	/* We provide here a back compatible with legacy OS simulatiom config file
          * In which, it have no addition config line for Mema, keep only one line
 	 * for legacy info 
          *  [time slice] [N = Number of CPU] [M = Number of Processes to be run]
          */
-        memramsz  =  0x100000000;
-        memswpsz[0] = 0x1000000;
-	for(sit = 1; sit < PAGING_MAX_MMSWP; sit++)
-		memswpsz[sit] = 0;
+	set_default_mem_sizes();
 #else
+	int sit;
 	/* Read input config of memory size: MEMRAM and upto 4 MEMSWP (mem swap)
 	 * Format: (size=0 result non-used memswap, must have RAM and at least 1 SWAP)
 	 *        MEM_RAM_SZ MEM_SWP0_SZ MEM_SWP1_SZ MEM_SWP2_SZ MEM_SWP3_SZ
 	*/
-	if (fscanf(file, FORMAT_ARG "\n", &memramsz) != 1) {
-		fprintf(stderr, "Missing RAM size in configuration '%s'\n", path);
+	long memory_line_pos = ftell(file);
+	char memory_line[256];
+	char trailing;
+	unsigned long sizes[PAGING_MAX_MMSWP + 1];
+	int parsed = 0;
+	if (memory_line_pos < 0) {
+		fprintf(stderr, "Cannot read configuration position in '%s'\n", path);
 		fclose(file);
 		exit(1);
 	}
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++) {
-		if (fscanf(file, FORMAT_ARG, &(memswpsz[sit])) != 1) {
-			fprintf(stderr, "Missing swap size %d in configuration '%s'\n",
-				sit, path);
+	if (fgets(memory_line, sizeof(memory_line), file) != NULL) {
+		parsed = sscanf(memory_line,
+			FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " " FORMAT_ARG " "
+			FORMAT_ARG " %c",
+			&sizes[0], &sizes[1], &sizes[2], &sizes[3], &sizes[4],
+			&trailing);
+	}
+	if (parsed == PAGING_MAX_MMSWP + 1) {
+		memramsz = sizes[0];
+		for (sit = 0; sit < PAGING_MAX_MMSWP; sit++)
+			memswpsz[sit] = sizes[sit + 1];
+	} else {
+		set_default_mem_sizes();
+		if (fseek(file, memory_line_pos, SEEK_SET) != 0) {
+			fprintf(stderr, "Cannot rewind legacy configuration '%s'\n", path);
 			fclose(file);
 			exit(1);
 		}
 	}
-
-	fscanf(file, "\n"); /* Final character */
 #endif
 #endif
 

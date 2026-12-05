@@ -27,6 +27,11 @@ void put_proc(struct pcb_t * proc);
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);
 
+/* Pin a running process while a syscall uses its PCB and memory state. */
+struct pcb_t *get_running_proc(struct krnl_t *krnl, uint32_t pid);
+void release_running_proc(struct pcb_t *proc);
+void remove_running_proc(struct pcb_t *proc);
+
 #ifdef __cplusplus
 }
 #endif

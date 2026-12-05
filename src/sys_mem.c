@@ -11,7 +11,7 @@
 #include "os-mm.h"
 #include "syscall.h"
 #include "libmem.h"
-#include "queue.h"
+#include "sched.h"
 #include <stdlib.h>
 
 #ifdef MM64
@@ -21,22 +21,6 @@
 #endif
 
 //typedef char BYTE;
-
-/* find_running_proc - get the pcb of a running process by its pid */
-static struct pcb_t *find_running_proc(struct krnl_t *krnl, uint32_t pid)
-{
-   struct queue_t *rl = krnl->running_list;
-   int i;
-
-   if (rl == NULL)
-      return NULL;
-
-   for (i = 0; i < rl->size; i++)
-      if (rl->proc[i] != NULL && rl->proc[i]->pid == pid)
-         return rl->proc[i];
-
-   return NULL;
-}
 
 int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
 {
@@ -50,7 +34,7 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
     * user process are not allowed to access directly pcb in kernel space
     * of syscall, so the kernel looks the caller up by its pid.
     */
-   struct pcb_t *caller = find_running_proc(krnl, pid);
+   struct pcb_t *caller = get_running_proc(krnl, pid);
 
    if (caller == NULL && memop != SYSMEM_IO_READ && memop != SYSMEM_IO_WRITE)
       return -1;
@@ -81,5 +65,6 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
             break;
    }
 
+   release_running_proc(caller);
    return ret;
 }

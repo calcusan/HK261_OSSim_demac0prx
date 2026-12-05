@@ -16,7 +16,8 @@
 #include <stdio.h>
 static struct queue_t ready_queue;
 static struct queue_t run_queue;
-static pthread_mutex_t queue_lock;
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t proc_refs_released = PTHREAD_COND_INITIALIZER;
 
 static struct queue_t running_list;
 #ifdef MLQ_SCHED
@@ -26,13 +27,21 @@ static int current_prio;
 #endif
 
 int queue_empty(void) {
+	int result = 1;
+
+	pthread_mutex_lock(&queue_lock);
 #ifdef MLQ_SCHED
 	unsigned long prio;
 	for (prio = 0; prio < MAX_PRIO; prio++)
-		if(!empty(&mlq_ready_queue[prio])) 
-			return 0;
+		if (!empty(&mlq_ready_queue[prio])) {
+			result = 0;
+			break;
+		}
 #endif
-	return (empty(&ready_queue) && empty(&run_queue));
+	if (result && (!empty(&ready_queue) || !empty(&run_queue)))
+		result = 0;
+	pthread_mutex_unlock(&queue_lock);
+	return result;
 }
 
 void init_scheduler(void) {
@@ -48,7 +57,57 @@ void init_scheduler(void) {
 	ready_queue.size = 0;
 	run_queue.size = 0;
 	running_list.size = 0;
-	pthread_mutex_init(&queue_lock, NULL);
+}
+
+struct pcb_t *get_running_proc(struct krnl_t *krnl, uint32_t pid)
+{
+	struct pcb_t *proc = NULL;
+
+	if (krnl == NULL)
+		return NULL;
+
+	pthread_mutex_lock(&queue_lock);
+	struct queue_t *rl = krnl->running_list;
+	if (rl != NULL) {
+		for (int i = 0; i < rl->size; i++) {
+			if (rl->proc[i] != NULL && rl->proc[i]->pid == pid) {
+				proc = rl->proc[i];
+				proc->syscall_refs++;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&queue_lock);
+	return proc;
+}
+
+void release_running_proc(struct pcb_t *proc)
+{
+	if (proc == NULL)
+		return;
+
+	pthread_mutex_lock(&queue_lock);
+	if (proc->syscall_refs == 0) {
+		fprintf(stderr, "Process reference underflow for PID %u\n", proc->pid);
+		abort();
+	}
+	proc->syscall_refs--;
+	if (proc->syscall_refs == 0)
+		pthread_cond_broadcast(&proc_refs_released);
+	pthread_mutex_unlock(&queue_lock);
+}
+
+void remove_running_proc(struct pcb_t *proc)
+{
+	if (proc == NULL)
+		return;
+
+	pthread_mutex_lock(&queue_lock);
+	if (proc->krnl != NULL && proc->krnl->running_list != NULL)
+		purgequeue(proc->krnl->running_list, proc);
+	while (proc->syscall_refs != 0)
+		pthread_cond_wait(&proc_refs_released, &queue_lock);
+	pthread_mutex_unlock(&queue_lock);
 }
 
 #ifdef MLQ_SCHED
@@ -84,11 +143,10 @@ struct pcb_t * get_mlq_proc(void) {
 }
 
 void put_mlq_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
-
-	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc);
 	if (proc->prio >= MAX_PRIO)
 		proc->prio = MAX_PRIO - 1;
@@ -97,11 +155,11 @@ void put_mlq_proc(struct pcb_t * proc) {
 }
 
 void add_mlq_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
-
-	pthread_mutex_lock(&queue_lock);
+	proc->syscall_refs = 0;
 	if (proc->prio >= MAX_PRIO)
 		proc->prio = MAX_PRIO - 1;
 	enqueue(&mlq_ready_queue[proc->prio], proc);
@@ -133,20 +191,19 @@ struct pcb_t * get_proc(void) {
 }
 
 void put_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->running_list = &running_list;
-
-	pthread_mutex_lock(&queue_lock);
 	purgequeue(&running_list, proc);
 	enqueue(&ready_queue, proc);
 	pthread_mutex_unlock(&queue_lock);
 }
 
 void add_proc(struct pcb_t * proc) {
+	pthread_mutex_lock(&queue_lock);
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->running_list = &running_list;
-
-	pthread_mutex_lock(&queue_lock);
+	proc->syscall_refs = 0;
 	enqueue(&ready_queue, proc);
 	pthread_mutex_unlock(&queue_lock);	
 }
