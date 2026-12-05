@@ -32,11 +32,50 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+/*
+ * Waveform file that talks to the kernel directly.
+ *
+ * Why: src/cpu.c defines global functions named read() and write() (the
+ * READ/WRITE instructions of the simulated CPU). In ./os they are linked
+ * into the same program, so the unqualified ::write(fd, buf, len) inside
+ * Verilator's default VerilatedVcdFile::write (verilated_vcd_c.cpp) jumps
+ * into cpu.c's write(proc, data, ...) with proc = fd = 3 -> SIGSEGV when
+ * the trace buffer is flushed (always at tracer->close(), and also during
+ * long runs when the buffer fills). ./dma_testbench does not link cpu.c,
+ * so it never showed the problem.
+ * Verilator lets us pass our own file object to VerilatedVcdC, so the fix
+ * stays in this file: syscall(SYS_*) cannot be overridden by any symbol
+ * of the OS.
+ */
+class VcdRawFile final : public VerilatedVcdFile {
+    int m_fd = -1;
+public:
+    bool open(const std::string& name) override {
+        m_fd = (int)::syscall(SYS_openat, AT_FDCWD, name.c_str(),
+                              O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0666);
+        return m_fd >= 0;
+    }
+    void close() override {
+        if (m_fd >= 0) ::syscall(SYS_close, m_fd);
+        m_fd = -1;
+    }
+    ssize_t write(const char* bufp, ssize_t len) override {
+        if (m_fd < 0) return len;  /* not open: drop the data quietly */
+        return (ssize_t)::syscall(SYS_write, m_fd, bufp, (size_t)len);
+    }
+};
 
 // DMA RTL simulation structures
 static Vdma_top* top = nullptr;
 static VerilatedContext* context = nullptr;
 static VerilatedVcdC* tracer = nullptr;
+static VcdRawFile* trace_file = nullptr;  /* owned here, outlives tracer */
 
 static bool is_tracing = false;
 static uint64_t sim_time = 0;
@@ -82,7 +121,8 @@ extern "C" int rtl_dma_init_simulation(void) {
     context->commandArgs(1, args);
     top = new Vdma_top(context, "dma_top");
 
-    tracer = new VerilatedVcdC;
+    trace_file = new VcdRawFile;
+    tracer = new VerilatedVcdC(trace_file);
     context->traceEverOn(true);
     top->trace(tracer, 99);
     tracer->open("rtl_trace.vcd");
@@ -105,6 +145,8 @@ extern "C" void rtl_dma_cleanup_simulation(void) {
         delete tracer;
         tracer = nullptr;
     }
+    delete trace_file;  /* only after the tracer that writes through it */
+    trace_file = nullptr;
     if (top) {
         top->final();
         delete top;
