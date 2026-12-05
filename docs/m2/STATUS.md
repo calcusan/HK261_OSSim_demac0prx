@@ -17,7 +17,7 @@
 | `validate_overlap_vm_area` (+ internal per-mm helper) | mm-vm.c | done, unit-tested |
 | `inc_vma_limit_mm` (process or kernel mm) and `inc_vma_limit` wrapper | mm-vm.c | done, unit-tested |
 | `__mm_swap_page` (returns the copy result, NULL-safe) | mm-vm.c | done, unit-tested |
-| Integration run on the real build (small RAM configs) | - | pending (section 3) |
+| Integration run on the real build (small RAM configs) | - | done |
 
 ## 2. Contract for other members
 
