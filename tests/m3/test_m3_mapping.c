@@ -570,10 +570,14 @@ static void test_page_table_dump(void)
   char output[512];
   const char *expected_all = "VA 0x0000000000001000 -> PTE 0x0000000080000000\n"
                              "VA 0x0000000000002000 -> PTE 0x0000010000000000\n"
-                             "VA 0xfffffffffffff000 -> PTE 0x0000000080001fff\n";
+                             "VA 0xfffffffffffff000 -> PTE 0x0000000080001fff\n"
+                             "[MM64] pid=0 tables PGD=1 P4D=2 PUD=2 PMD=2 PT=2"
+                             " bytes=36864 lookup_walks=7 lookup_entry_reads=24\n";
   init_mapping_fixture(&fixture);
   capture_dump(&fixture.process, 0, (addr_t)-1, 0, output, sizeof(output));
-  assert(output[0] == '\0');
+  assert(strcmp(output, "[MM64] pid=0 tables PGD=1 P4D=0 PUD=0 PMD=0 PT=0"
+                        " bytes=4096 lookup_walks=0 lookup_entry_reads=0\n") == 0);
+  assert(pte_get_entry(&fixture.process_mm, 0, &fixture.process) == 0);
   capture_dump(NULL, 0, (addr_t)-1, -1, output, sizeof(output));
   assert(output[0] == '\0');
 
@@ -585,6 +589,14 @@ static void test_page_table_dump(void)
   assert(pte_set_fpn(&fixture.process_mm, 1, 0, &fixture.process) == 0);
   assert(pte_set_entry(&fixture.process_mm, 2, UINT64_C(1) << 40, &fixture.process) == 0);
   assert(pte_set_fpn(&fixture.kernel_mm, 3, 5, &fixture.process) == 0);
+
+  assert(pte_get_entry(&fixture.process_mm, 1, &fixture.process) == PAGING_PTE_PRESENT_MASK);
+  assert(pte_get_entry(&fixture.process_mm, 2, &fixture.process) == (UINT64_C(1) << 40));
+  assert(pte_get_entry(&fixture.process_mm, last_pgn, &fixture.process) ==
+         (PAGING_PTE_PRESENT_MASK | 8191));
+  assert(pte_get_entry(&fixture.process_mm, 3, &fixture.process) == 0);
+  assert(pte_get_entry(&fixture.process_mm, UINT64_C(1) << 36, &fixture.process) == 0);
+  assert(pte_get_entry(&fixture.process_mm, UINT64_C(1) << 27, &fixture.process) == 0);
 
   int before = live_allocations;
   allocations_before_failure = 0;
@@ -598,10 +610,13 @@ static void test_page_table_dump(void)
   assert(output[0] == '\0');
   allocations_before_failure = -1;
   assert(live_allocations == before);
-  assert(pte_get_entry(&fixture.process_mm, 1, &fixture.process) == PAGING_PTE_PRESENT_MASK);
-  assert(pte_get_entry(&fixture.process_mm, 2, &fixture.process) == (UINT64_C(1) << 40));
-  assert(pte_get_entry(&fixture.process_mm, last_pgn, &fixture.process) ==
-         (PAGING_PTE_PRESENT_MASK | 8191));
+  capture_dump(&fixture.process, 0, (addr_t)-1, 0, output, sizeof(output));
+  assert(strcmp(output, expected_all) == 0);
+
+  struct pcb_t kernel_view = {.pid = 99, .mm = &fixture.kernel_mm};
+  capture_dump(&kernel_view, 0, (addr_t)-1, 0, output, sizeof(output));
+  assert(strstr(output, "[MM64] pid=99 tables PGD=1 P4D=1 PUD=1 PMD=1 PT=1"
+                        " bytes=20480 lookup_walks=0 lookup_entry_reads=0\n") != NULL);
   destroy_mapping_fixture(&fixture);
 }
 
@@ -648,7 +663,7 @@ int main(void)
   test_swap_copy();
   puts("M3 swap: PTE encoding, page copying, and I/O failure conditions passed");
   test_page_table_dump();
-  puts("M3 page-table dump: sparse traversal, range filtering, and full dump passed");
+  puts("M3 page-table dump: sparse traversal, range filtering, and lookup stats passed");
   test_list_helpers();
   puts("M3 list helpers: validation and allocation failures passed");
   return 0;

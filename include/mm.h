@@ -98,8 +98,7 @@ extern "C" {
 /* Extract SWAPTYPE */
 #define PAGING_PTE_SWPTYP(pte)  GETVAL(pte, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT)
 
-/* Memory range operator */
-/* TODO implement the INCLUDE and OVERLAP checking mechanism */
+/* Half-open address ranges. */
 static inline int paging_range_contains(addr_t outer_start, addr_t outer_end,
                                         addr_t inner_start, addr_t inner_end)
 {
