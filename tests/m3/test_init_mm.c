@@ -79,19 +79,19 @@ static void check_empty_metadata(const struct mm_struct *mm)
   }
 }
 
-static void check_initialized_mm(const struct mm_struct *mm)
+static void check_initialized_mm(const struct mm_struct *mm, addr_t base)
 {
   check_empty_metadata(mm);
   assert(mm->pgd != NULL);
-  for (size_t i = 0; i < 512; i++)
+  for (size_t i = 0; i < PAGING64_TABLE_ENTRIES; i++)
     assert(mm->pgd[i] == 0);
 
   const struct vm_area_struct *vma = mm->mmap;
   assert(vma != NULL);
   assert(vma->vm_id == 0);
-  assert(vma->vm_start == 0);
-  assert(vma->vm_end == 0);
-  assert(vma->sbrk == 0);
+  assert(vma->vm_start == base);
+  assert(vma->vm_end == base);
+  assert(vma->sbrk == base);
   assert(vma->vm_mm == mm);
   assert(vma->vm_freerg_list != NULL);
   assert(vma->vm_freerg_list->rg_start == vma->vm_start);
@@ -103,7 +103,7 @@ static void check_initialized_mm(const struct mm_struct *mm)
 static void free_test_tables(addr_t *table, int level)
 {
   if (level < 4) {
-    for (size_t i = 0; i < PAGING64_MAX_PGN; i++) {
+    for (size_t i = 0; i < PAGING64_TABLE_ENTRIES; i++) {
       if (table[i] != 0)
         free_test_tables((addr_t *)(uintptr_t)table[i], level + 1);
     }
@@ -356,11 +356,11 @@ int main(void)
 
   int result = init_mm(&kernel_mm, NULL);
   assert(result == 0);
-  check_initialized_mm(&kernel_mm);
+  check_initialized_mm(&kernel_mm, PAGING64_KERNEL_HEAP_START);
 
   result = init_mm(process.mm, &process);
   assert(result == 0);
-  check_initialized_mm(process.mm);
+  check_initialized_mm(process.mm, 0);
   assert(kernel_mm.pgd != process_mm.pgd);
   assert(kernel_mm.mmap != process_mm.mmap);
   assert(live_allocations == 6);

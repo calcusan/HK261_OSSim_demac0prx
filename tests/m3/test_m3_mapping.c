@@ -140,7 +140,7 @@ static void init_mapping_fixture(struct mapping_fixture *fixture)
 static void free_test_tables(addr_t *table, int level)
 {
   if (level < 4) {
-    for (size_t i = 0; i < PAGING64_MAX_PGN; i++) {
+    for (size_t i = 0; i < PAGING64_TABLE_ENTRIES; i++) {
       if (table[i] != 0)
         free_test_tables((addr_t *)(uintptr_t)table[i], level + 1);
     }
@@ -265,7 +265,8 @@ static void test_vm_map_ram_and_kernel(void)
   struct vm_rg_struct region = previous;
   const addr_t numbers[] = {0, 5, 6};
   const addr_t failure = (addr_t)-1;
-  const addr_t pgn = 511;
+  /* Cross a page table boundary beyond the virtual heap ranges. */
+  const addr_t pgn = PAGING64_MAX_PGN + PAGING64_TABLE_ENTRIES - 1;
   const addr_t start = pgn * PAGING64_PAGESZ;
   const addr_t end = start + 2 * PAGING64_PAGESZ;
   init_mapping_fixture(&fixture);
