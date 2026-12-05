@@ -25,6 +25,18 @@
 static pthread_mutex_t mmvm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t kmm_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Page geometry of this build: MEMPHY frames and the M3 page table use
+ * PAGING64_PAGESZ under MM64, so libmem must split addresses the same way */
+#ifdef MM64
+#define LM_PAGESZ  PAGING64_PAGESZ
+#define LM_MAX_PGN PAGING64_MAX_PGN
+#else
+#define LM_PAGESZ  PAGING_PAGESZ
+#define LM_MAX_PGN PAGING_MAX_PGN
+#endif
+#define LM_PGN(addr)   ((addr_t)(addr) / LM_PAGESZ)
+#define LM_OFFST(addr) ((addr_t)(addr) % LM_PAGESZ)
+
 /*enlist_vm_freerg_list - add new rg to freerg_list
  *@mm: memory region
  *@rg_elmt: new region
@@ -262,7 +274,7 @@ int libfree(struct pcb_t *proc, uint32_t reg_index)
  */
 int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
 {
-  if (mm == NULL || pgn < 0 || pgn >= PAGING_MAX_PGN || fpn == NULL || caller == NULL) return -1;
+  if (mm == NULL || pgn < 0 || pgn >= LM_MAX_PGN || fpn == NULL || caller == NULL) return -1;
 
   uint64_t pte = pte_get_entry(mm, pgn, caller);
 
@@ -326,16 +338,16 @@ int pg_getpage(struct mm_struct *mm, int pgn, int *fpn, struct pcb_t *caller)
  *@value: value
  *
  */
-int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller)
+int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *caller)
 {
-  int pgn = PAGING_PGN(addr);
-  int off = PAGING_OFFST(addr);
+  int pgn = LM_PGN(addr);
+  addr_t off = LM_OFFST(addr);
   int fpn;
 
   if (pg_getpage(mm, pgn, &fpn, caller) != 0)
     return -1; /* invalid page access */
 
-  int phyaddr = fpn * PAGING_PAGESZ + off;
+  addr_t phyaddr = (addr_t)fpn * LM_PAGESZ + off;
 
   /* MEMPHY READ: SYSCALL 17 sys_memmap with SYSMEM_IO_READ */
   struct sc_regs regs;
@@ -355,17 +367,17 @@ int pg_getval(struct mm_struct *mm, int addr, BYTE *data, struct pcb_t *caller)
  *@value: value
  *
  */
-int pg_setval(struct mm_struct *mm, int addr, BYTE value, struct pcb_t *caller)
+int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *caller)
 {
-  int pgn = PAGING_PGN(addr);
-  int off = PAGING_OFFST(addr);
+  int pgn = LM_PGN(addr);
+  addr_t off = LM_OFFST(addr);
   int fpn;
 
   /* Get the page to MEMRAM, swap from MEMSWAP if needed */
   if (pg_getpage(mm, pgn, &fpn, caller) != 0)
     return -1; /* invalid page access */
 
-  int phyaddr = fpn * PAGING_PAGESZ + off;
+  addr_t phyaddr = (addr_t)fpn * LM_PAGESZ + off;
 
   /* MEMPHY WRITE: SYSCALL 17 sys_memmap with SYSMEM_IO_WRITE */
   struct sc_regs regs;
@@ -582,10 +594,10 @@ static int dma_phys(struct pcb_t *caller, struct mm_struct *mm, addr_t vaddr, ad
 {
   int fpn;
 
-  if (pg_getpage(mm, PAGING_PGN(vaddr), &fpn, caller) != 0)
+  if (pg_getpage(mm, LM_PGN(vaddr), &fpn, caller) != 0)
     return -1;
 
-  *paddr = (addr_t)fpn * PAGING_PAGESZ + PAGING_OFFST(vaddr);
+  *paddr = (addr_t)fpn * LM_PAGESZ + LM_OFFST(vaddr);
   return 0;
 }
 
@@ -602,7 +614,7 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   struct mm_struct *smm, *dmm;
   struct krnl_t *krnl;
   addr_t done = 0;
-  int ret = 0;
+  int ret = 0, submitted = 0;
 
   if (caller == NULL || caller->mm == NULL || (krnl = caller->krnl) == NULL || krnl->mm == NULL)
     return -1;
@@ -619,8 +631,8 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
       drg->rg_start + offset + size > drg->rg_end)
     ret = -1;
 
-  /* shortcut: waits for each do_dma to return; go async once M5's do_dma reports
-   * completion through dma_done_callback and the scheduler can block a process */
+  /* do_dma only queues the copy; the wait below makes DMA_MEMCPY finish
+   * before the next instruction (no scheduler support to block the process) */
   while (ret == 0 && done < size)
   {
     /* One descriptor per physically contiguous piece: split at page boundaries */
@@ -628,20 +640,28 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
     addr_t dva = drg->rg_start + offset + done;
     addr_t chunk = size - done, spa, dpa;
 
-    if (PAGING_PAGESZ - PAGING_OFFST(sva) < chunk)
-      chunk = PAGING_PAGESZ - PAGING_OFFST(sva);
-    if (PAGING_PAGESZ - PAGING_OFFST(dva) < chunk)
-      chunk = PAGING_PAGESZ - PAGING_OFFST(dva);
+    if (LM_PAGESZ - LM_OFFST(sva) < chunk)
+      chunk = LM_PAGESZ - LM_OFFST(sva);
+    if (LM_PAGESZ - LM_OFFST(dva) < chunk)
+      chunk = LM_PAGESZ - LM_OFFST(dva);
 
     /* do_dma (M5) receives MEMRAM physical addresses, already validated */
-    if (dma_phys(caller, smm, sva, &spa) != 0 || dma_phys(caller, dmm, dva, &dpa) != 0 ||
-        do_dma(caller, spa, dpa, chunk) != 0)
+    if (dma_phys(caller, smm, sva, &spa) != 0 || dma_phys(caller, dmm, dva, &dpa) != 0)
       ret = -1;
+    else if (do_dma(caller, spa, dpa, chunk) != 0)
+      ret = -1;
+    else
+      submitted = 1;
     done += chunk;
   }
 
   pthread_mutex_unlock(&kmm_lock);
   pthread_mutex_unlock(&mmvm_lock);
+
+  /* Wait outside the locks so other CPUs keep running; also collects pieces
+   * already queued when a later piece failed */
+  if (submitted && dma_wait_pid(caller->pid) != DMA_OK)
+    ret = -1;
   return ret;
 }
 
@@ -758,23 +778,30 @@ int __write_user_mem(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, B
  */
 int free_pcb_memph(struct pcb_t *caller)
 {
+  struct vm_area_struct *vma;
+  addr_t pgn;
+
+  if (caller == NULL || caller->mm == NULL || caller->krnl == NULL)
+    return -1;
+
   pthread_mutex_lock(&mmvm_lock);
-  int pagenum, fpn;
-  uint32_t pte;
 
-  for (pagenum = 0; pagenum < PAGING_MAX_PGN; pagenum++)
+  /* Only [vm_start, vm_end) of each area is mapped; give every frame back
+   * to the device that holds it and clear the entry */
+  for (vma = caller->mm->mmap; vma != NULL; vma = vma->vm_next)
   {
-    pte = caller->mm->pgd[pagenum];
+    for (pgn = LM_PGN(vma->vm_start); pgn < LM_PGN(vma->vm_end + LM_PAGESZ - 1); pgn++)
+    {
+      addr_t pte = pte_get_entry(caller->mm, pgn, caller);
 
-    if (PAGING_PAGE_PRESENT(pte))
-    {
-      fpn = PAGING_FPN(pte);
-      MEMPHY_put_freefp(caller->krnl->mram, fpn);
-    }
-    else
-    {
-      fpn = PAGING_SWP(pte);
-      MEMPHY_put_freefp(caller->krnl->active_mswp, fpn);
+      if (PAGING_PAGE_PRESENT(pte))
+        MEMPHY_put_freefp(caller->krnl->mram, PAGING_FPN(pte));
+      else if (pte & PAGING_PTE_SWAPPED_MASK)
+        MEMPHY_put_freefp(caller->krnl->active_mswp, PAGING_PTE_SWP(pte));
+      else
+        continue; /* never mapped */
+
+      pte_set_entry(caller->mm, pgn, 0, caller);
     }
   }
 
