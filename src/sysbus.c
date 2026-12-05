@@ -6,7 +6,18 @@
  * personal permission to use and modify the Licensed Source Code
  * for the sole purpose of studying while attending the course CO2018.
  *
- * system bus - Only for dma_testbech simulation access
+ * system bus - path between the DMA RTL and memory
+ *
+ * Owner: M5.
+ * The RTL calls dpi_bank_read32_legacy / dpi_bank_write32_legacy (DPI
+ * imports) with a 64-bit bus address. Here they are served byte by byte
+ * (endianness independent, as advised by the assignment) from either the
+ * standalone memory bank or the attached OS RAM.
+ *
+ * Thread model: only the thread that is clocking the RTL calls into the
+ * bus (the co-processor thread in ./os, the main thread in
+ * ./dma_testbench). The engine serialises transfers, so the globals below
+ * need no lock.
  */
 
 #include <stdio.h>
@@ -16,9 +27,6 @@
 #include <stdbool.h>
 #include "sysbus.h"
 
-// Maximum number of memory banks supported
-#define MAX_MEMORY_BANKS 8
-
 // Memory bank structure
 typedef struct {
     uint8_t* data;
@@ -27,8 +35,24 @@ typedef struct {
 } memory_bank_t_struct;
 
 // Array of memory banks
-static memory_bank_t_struct g_banks[MAX_MEMORY_BANKS] = {0};
+static memory_bank_t_struct g_banks[MAX_MEMORY_BANKS] = {{0}};
 static int g_bank_count = 0;
+
+/* Attached back-end (OS RAM). ctx == NULL means "use bank 0". */
+static void *g_ctx = NULL;
+static uint64_t g_ctx_size = 0;
+static sysbus_read8_fn g_rd = NULL;
+static sysbus_write8_fn g_wr = NULL;
+
+/* Transfer window */
+static int g_win_on = 0;
+static uint64_t g_win_dst = 0;
+static uint64_t g_win_len = 0;
+static int g_win_fault = 0;
+static uint64_t g_win_written = 0;
+
+static unsigned long g_done_count = 0;
+static int g_verbose = 1;
 
 // Initialize a memory bank with given size in bytes
 memory_bank_t memory_bank_init(size_t size_bytes) {
@@ -93,20 +117,113 @@ int memory_bank_is_available(void) {
     return 0;
 }
 
-// Get pointer to locate data at offset
+// Get pointer to locate data at offset (bank 0 only)
 void* memory_bank_get_ptr(uint64_t offset) {
-    if (offset >= g_banks[0].size) {
+    if (!g_banks[0].initialized || g_banks[0].data == NULL)
         return NULL;
-    }
+    if (offset >= g_banks[0].size)
+        return NULL;
 
     return g_banks[0].data + offset;
 }
 
 // Get bank size in bytes
-size_t memory_bank_get_size() {
-    return g_banks[0].size;
+size_t memory_bank_get_size(void) {
+    return g_banks[0].initialized ? g_banks[0].size : 0;
 }
 
+/* ---------- Back-end selection ---------- */
+
+void sysbus_attach(void *ctx, uint64_t size, sysbus_read8_fn rd, sysbus_write8_fn wr)
+{
+    g_ctx = ctx;
+    g_ctx_size = size;
+    g_rd = rd;
+    g_wr = wr;
+}
+
+void sysbus_detach(void)
+{
+    g_ctx = NULL;
+    g_ctx_size = 0;
+    g_rd = NULL;
+    g_wr = NULL;
+}
+
+uint64_t sysbus_size(void)
+{
+    if (g_ctx != NULL)
+        return g_ctx_size;
+    return (uint64_t)memory_bank_get_size();
+}
+
+int sysbus_read8(uint64_t addr, uint8_t *val)
+{
+    if (val == NULL || addr >= sysbus_size())
+        return -1;
+
+    if (g_ctx != NULL)
+        return g_rd ? g_rd(g_ctx, addr, val) : -1;
+
+    *val = g_banks[0].data[addr];
+    return 0;
+}
+
+int sysbus_write8(uint64_t addr, uint8_t val)
+{
+    if (addr >= sysbus_size())
+        return -1;
+
+    if (g_ctx != NULL)
+        return g_wr ? g_wr(g_ctx, addr, val) : -1;
+
+    g_banks[0].data[addr] = val;
+    return 0;
+}
+
+/* ---------- Transfer window ---------- */
+
+void sysbus_set_window(uint64_t src, uint64_t dst, uint64_t len)
+{
+    (void)src; /* reads are harmless: only bounded by the memory size */
+    g_win_on = 1;
+    g_win_dst = dst;
+    g_win_len = len;
+    g_win_fault = 0;
+    g_win_written = 0;
+}
+
+void sysbus_clear_window(void)
+{
+    g_win_on = 0;
+}
+
+int sysbus_fault(void)
+{
+    return g_win_fault;
+}
+
+uint64_t sysbus_bytes_written(void)
+{
+    return g_win_written;
+}
+
+unsigned long sysbus_done_count(void)
+{
+    return g_done_count;
+}
+
+void sysbus_set_verbose(int on)
+{
+    g_verbose = on;
+}
+
+static int in_write_window(uint64_t addr)
+{
+    if (!g_win_on)
+        return 1;           /* no window: plain bus access */
+    return addr >= g_win_dst && addr - g_win_dst < g_win_len;
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,45 +231,66 @@ extern "C" {
 
 /**
  * DPI Callback: Called from RTL when DMA read access
+ * Reads 4 bytes, little-endian. A byte outside the memory reads as 0
+ * (the RTL may read up to 3 bytes past the source on the last word).
  */
 int dpi_bank_read32_legacy(long long offset) {
-    uint8_t data[4] = {0};
+    uint32_t word = 0;
+    uint64_t base = (uint64_t)offset;
 
-    void* src = memory_bank_get_ptr((size_t)offset);
+    for (int i = 0; i < 4; i++) {
+        uint8_t b = 0;
+        if (sysbus_read8(base + (uint64_t)i, &b) != 0)
+            b = 0;
+        word |= ((uint32_t)b) << (8 * i);
+    }
 
-    //printf("MEM READ RESULT: Address=%p, DPI return=%x, Readback=%x, Match=%d\n",
-    //        (void*)((size_t)offset), *(unsigned int*)data, *(unsigned int*)data, 1);
-    //fflush(stdout);
-    
-    memcpy(&data, src, 4);
-
-    return  *((uint32_t*)data);
+    return (int)word;
 }
 
 /**
  * DPI Callback: Called from RTL when DMA write access
+ * Writes 4 bytes, little-endian, but only the bytes inside the transfer
+ * window. The RTL repeats the same write while its write strobe is held,
+ * which is harmless. g_win_written records how far into the window the
+ * writes reached, so after a good transfer it equals the length.
  */
 int dpi_bank_write32_legacy(long long offset, int value) {
-    void* dst = memory_bank_get_ptr((size_t)offset);
-    //printf("MEM WRITE RESULT: Address=%p, Write data=%x, Write rc=0, Readback=%x, Match=1\n",
-    //        (void*)((size_t)offset), *(unsigned int*)&value, *(unsigned int*)&value);
-    memcpy(dst,  &value, 4);
-    //fflush(stdout);
-       
-    return 0;
+    uint32_t word = (uint32_t)value;
+    uint64_t base = (uint64_t)offset;
+    int rc = 0;
+
+    for (int i = 0; i < 4; i++) {
+        uint64_t addr = base + (uint64_t)i;
+        if (!in_write_window(addr))
+            continue;   /* tail bytes beyond the destination: drop */
+        if (sysbus_write8(addr, (uint8_t)(word >> (8 * i))) != 0) {
+            g_win_fault = 1;
+            rc = -1;
+        } else if (g_win_on && addr - g_win_dst + 1 > g_win_written) {
+            g_win_written = addr - g_win_dst + 1;
+        }
+    }
+
+    return rc;
 }
 
 
 /**
  * DPI Callback: Called from RTL when DMA transfer completes
+ * (rising edge of ch_done). The RTL's IRQ line is never enabled
+ * (intr_en = 0 inside the model), so this callback is the completion
+ * interrupt of the co-processor.
  */
 void dma_done_callback(void)
 {
-    printf("DMA completed\n");
-    fflush(stdout);   // keep ordering vs. printf_IMPORTANT output
+    g_done_count++;
+    if (g_verbose) {
+        printf("DMA completed\n");
+        fflush(stdout);   // keep ordering vs. printf_IMPORTANT output
+    }
 }
 
 #ifdef __cplusplus
 }
 #endif
-

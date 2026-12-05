@@ -24,6 +24,8 @@ static int put_calls;
 static int successful_puts;
 static int omit_frame_number;
 static addr_t blocked_release;
+static struct memphy_struct *expected_swap;
+static int swap_put_calls;
 
 static struct memphy_struct *read_device;
 static struct memphy_struct *write_device;
@@ -73,6 +75,12 @@ int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *fpn)
 
 int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn)
 {
+  if (mp != NULL && mp == expected_swap) {
+    assert(fpn == 9);
+    swap_put_calls++;
+    return 0;
+  }
+
   assert(mp == expected_ram);
   put_calls++;
   for (size_t i = 0; i < acquired_frames; i++) {
@@ -148,6 +156,16 @@ static void destroy_mapping_fixture(struct mapping_fixture *fixture)
   free(fixture->kernel_mm.mmap->vm_freerg_list);
   free(fixture->process_mm.mmap);
   free(fixture->kernel_mm.mmap);
+  while (fixture->process_mm.fifo_pgn != NULL) {
+    struct pgn_t *next = fixture->process_mm.fifo_pgn->pg_next;
+    free(fixture->process_mm.fifo_pgn);
+    fixture->process_mm.fifo_pgn = next;
+  }
+  while (fixture->kernel_mm.fifo_pgn != NULL) {
+    struct pgn_t *next = fixture->kernel_mm.fifo_pgn->pg_next;
+    free(fixture->kernel_mm.fifo_pgn);
+    fixture->kernel_mm.fifo_pgn = next;
+  }
   expected_ram = NULL;
   assert(live_allocations == 0);
 }
@@ -281,6 +299,7 @@ static void test_vm_map_ram_and_kernel(void)
   assert_rolled_back_frames();
   assert(pte_get_entry(&fixture.process_mm, pgn, &fixture.process) == 0);
   assert(pte_get_entry(&fixture.process_mm, pgn + 1, &fixture.process) == 0);
+  assert(fixture.process_mm.fifo_pgn == NULL);
   assert(live_allocations == before);
   assert_region_unchanged(&region, &previous);
 
@@ -293,6 +312,7 @@ static void test_vm_map_ram_and_kernel(void)
   assert(pte_get_entry(&fixture.process_mm, pgn, &fixture.process) == 0);
   assert(pte_get_entry(&fixture.process_mm, pgn + 1, &fixture.process) ==
          (PAGING_PTE_PRESENT_MASK | 3));
+  assert(fixture.process_mm.fifo_pgn == NULL);
   assert(live_allocations == before_collision);
   assert_region_unchanged(&region, &previous);
 
@@ -305,7 +325,10 @@ static void test_vm_map_ram_and_kernel(void)
   assert(pte_get_entry(&fixture.process_mm, pgn + 1, &fixture.process) ==
          (PAGING_PTE_PRESENT_MASK | 5));
   assert(pte_get_entry(&fixture.kernel_mm, pgn, &fixture.process) == 0);
-  assert(live_allocations == before_collision + 1);
+  assert(fixture.process_mm.fifo_pgn->pgn == pgn + 1);
+  assert(fixture.process_mm.fifo_pgn->pg_next->pgn == pgn);
+  assert(fixture.process_mm.fifo_pgn->pg_next->pg_next == NULL);
+  assert(live_allocations == before_collision + 3);
   assert(frame_checked_out[0] == 1 && frame_checked_out[1] == 1 && put_calls == 0);
 
   region = previous;
@@ -315,6 +338,7 @@ static void test_vm_map_ram_and_kernel(void)
   assert(pte_get_entry(&fixture.kernel_mm, pgn, &fixture.process) ==
          (PAGING_PTE_PRESENT_MASK | 6));
   assert(pte_get_entry(&fixture.process_mm, pgn, &fixture.process) == PAGING_PTE_PRESENT_MASK);
+  assert(fixture.kernel_mm.fifo_pgn->pgn == pgn);
   assert(frame_checked_out[2] == 1 && put_calls == 0);
   destroy_mapping_fixture(&fixture);
 }
@@ -349,10 +373,57 @@ static void test_frame_release_failure(void)
   assert(pte_get_entry(&fixture.kernel_mm, start / PAGING64_PAGESZ, &fixture.process) ==
          (PAGING_PTE_PRESENT_MASK | 7));
   assert(region.rg_start == start && region.rg_end == start + PAGING64_PAGESZ);
-  assert(live_allocations == before + 4);
+  assert(live_allocations == before + 5);
   blocked_release = UINT64_MAX;
   assert(MEMPHY_put_freefp(&fixture.ram, 0) == 0);
   destroy_mapping_fixture(&fixture);
+}
+
+static void test_destroy_mm(void)
+{
+  struct mapping_fixture fixture = {0};
+  struct memphy_struct active_swap = {0};
+  struct memphy_struct backing_swap = {0};
+  struct memphy_struct *devices[PAGING_MAX_MMSWP] = {&active_swap, NULL, &backing_swap};
+  struct vm_rg_struct region = {0};
+  const addr_t numbers[] = {0, 5, 7};
+  const addr_t distant = UINT64_C(1) << PAGING64_ADDR_PGD_LOBIT;
+  const addr_t distant_pgn = distant >> PAGING64_ADDR_PT_SHIFT;
+  init_mapping_fixture(&fixture);
+  fixture.kernel.active_mswp = &active_swap;
+  fixture.kernel.mswp = devices;
+  expected_swap = &backing_swap;
+  swap_put_calls = 0;
+  supply_frames(numbers, 3);
+
+  assert(vm_map_ram(&fixture.process, 0, PAGING64_PAGESZ, 0, 1, &region) == 0);
+  assert(vm_map_ram(&fixture.process, distant, distant + PAGING64_PAGESZ,
+                    distant, 1, &region) == 0);
+  assert(vm_map_kernel(&fixture.process, 0, PAGING64_PAGESZ, 0, 1, &region) == 0);
+  assert(pte_set_swap(&fixture.process, 512, 2, 9) == 0);
+  assert(destroy_mm(NULL, &fixture.kernel) == -1);
+
+  blocked_release = 5;
+  assert(destroy_mm(&fixture.process_mm, &fixture.kernel) == -1);
+  assert(fixture.process_mm.pgd[0] == 0 && fixture.process_mm.pgd[1] != 0);
+  assert(pte_get_entry(&fixture.process_mm, distant_pgn, NULL) ==
+         (PAGING_PTE_PRESENT_MASK | 5));
+  assert(fixture.process_mm.mmap != NULL && fixture.process_mm.fifo_pgn != NULL);
+  assert(put_calls == 2 && successful_puts == 1 && swap_put_calls == 1);
+  assert(frame_checked_out[0] == 0 && frame_checked_out[1] == 1 && frame_checked_out[2] == 1);
+
+  blocked_release = UINT64_MAX;
+  assert(destroy_mm(&fixture.process_mm, &fixture.kernel) == 0);
+  assert(fixture.process_mm.pgd == NULL && fixture.process_mm.mmap == NULL &&
+         fixture.process_mm.fifo_pgn == NULL);
+  assert(destroy_mm(&fixture.process_mm, &fixture.kernel) == 0);
+  assert(put_calls == 3 && successful_puts == 2 && swap_put_calls == 1);
+  assert(pte_get_entry(&fixture.kernel_mm, 0, NULL) == (PAGING_PTE_PRESENT_MASK | 7));
+  assert(destroy_mm(&fixture.kernel_mm, &fixture.kernel) == 0);
+  assert(put_calls == 4 && successful_puts == 3 && swap_put_calls == 1);
+  assert(frame_checked_out[2] == 0 && live_allocations == 0);
+  expected_ram = NULL;
+  expected_swap = NULL;
 }
 
 static void test_swap_encoding(void)
@@ -570,6 +641,7 @@ int main(void)
   test_alloc_pages_range();
   test_vm_map_ram_and_kernel();
   test_frame_release_failure();
+  test_destroy_mm();
   puts("M3 RAM mapping: frame acquisition, rollback, release failures, and root selection passed");
   test_swap_encoding();
   test_swap_copy();

@@ -10,6 +10,7 @@
 
 #include "syscall.h"
 #include "common.h"
+#include "sched.h"
 
 #define __SYSCALL(nr, sym) extern int __##sym(struct krnl_t*, uint32_t,struct sc_regs*);
 #include "syscalltbl.lst"
@@ -38,6 +39,9 @@ int __sys_ni_syscall(struct krnl_t *krnl, struct sc_regs *regs)
 #define __SYSCALL(nr, sym) case nr: return __##sym(krnl,pid,regs);
 int _syscall(struct krnl_t *krnl, uint32_t pid, uint32_t nr, struct sc_regs* regs)
 {
+	if (regs == NULL || find_running_proc(krnl, pid) == NULL)
+		return -1;
+
 	switch (nr) {
 	#include "syscalltbl.lst"
 	default: return __sys_ni_syscall(krnl, regs);

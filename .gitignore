@@ -1,3 +1,13 @@
 /context_EN/
 /context_VI/
 /CODEX_M3_CONTEXT_ONLY_PROMPT.md
+/obj/
+/logs/
+/os
+/dma_testbench
+/src/syscalltbl.lst
+/M4_SESSION_NOTES.md
+/.vscode/
+*.o
+*.exe
+*.vcd

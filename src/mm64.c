@@ -391,13 +391,16 @@ addr_t vmap_page_range(struct pcb_t *caller,           // process call
   if (caller == NULL)
     return (addr_t)-1;
 
-  addr_t result = map_page_range(caller->mm, addr, pgnum, frames, ret_rg);
+  return map_page_range(caller->mm, addr, pgnum, frames, ret_rg);
+}
 
-  /* Tracking for later page replacement activities (if needed)
-   * Enqueue new usage page */
-  //enlist_pgn_node(&caller->krnl->mm->fifo_pgn, pgn64 + pgit);
-
-  return result;
+static void free_page_nodes(struct pgn_t *pages)
+{
+  while (pages != NULL) {
+    struct pgn_t *next = pages->pg_next;
+    free(pages);
+    pages = next;
+  }
 }
 
 static int release_ram_frames(struct memphy_struct *ram, struct framephy_struct *frames)
@@ -496,14 +499,37 @@ static int ram_range_fits(struct mm_struct *mm, addr_t astart, addr_t aend,
   return INCLUDE(astart, aend, mapstart, end);
 }
 
-static addr_t finish_ram_mapping(struct memphy_struct *ram, struct framephy_struct *frames,
-                                 addr_t mapping_result)
+static addr_t map_ram_range(struct pcb_t *caller, struct mm_struct *mm,
+                            addr_t astart, addr_t aend, addr_t mapstart, int count,
+                            struct vm_rg_struct *ret_rg)
 {
-  if (mapping_result != 0) {
-    release_ram_frames(ram, frames);
+  if (!ram_range_fits(mm, astart, aend, mapstart, count, ret_rg))
+    return (addr_t)-1;
+
+  struct framephy_struct *frames = NULL;
+  if (alloc_pages_range(caller, count, &frames) != 0)
+    return (addr_t)-1;
+
+  /* Allocate all replacement metadata before changing the page tables. */
+  struct pgn_t *new_pages = NULL;
+  struct pgn_t **next = &new_pages;
+  addr_t first_pgn = mapstart >> PAGING64_ADDR_PT_SHIFT;
+  int remaining = count;
+  while (remaining > 0) {
+    if (enlist_pgn_node(next, first_pgn + (addr_t)(remaining - 1)) != 0)
+      break;
+    next = &(*next)->pg_next;
+    remaining--;
+  }
+
+  if (remaining != 0 || map_page_range(mm, mapstart, count, frames, ret_rg) != 0) {
+    free_page_nodes(new_pages);
+    release_ram_frames(caller->krnl->mram, frames);
     return (addr_t)-1;
   }
 
+  *next = mm->fifo_pgn;
+  mm->fifo_pgn = new_pages;
   while (frames != NULL) {
     struct framephy_struct *next = frames->fp_next;
     free(frames);
@@ -523,41 +549,17 @@ static addr_t finish_ram_mapping(struct memphy_struct *ram, struct framephy_stru
  */
 addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
-  if (caller == NULL || caller->krnl == NULL ||
-      !ram_range_fits(caller->mm, astart, aend, mapstart, incpgnum, ret_rg))
+  if (caller == NULL || caller->krnl == NULL)
     return (addr_t)-1;
-
-  struct framephy_struct *frm_lst = NULL;
-  /*@bksysnet: author provides a feasible solution of getting frames
-   *FATAL logic in here, wrong behaviour if we have not enough page
-   *i.e. we request 1000 frames meanwhile our RAM has size of 3 frames
-   *Don't try to perform that case in this simple work, it will result
-   *in endless procedure of swap-off to get frame and we have not provide
-   *duplicate control mechanism, keep it simple
-   */
-  addr_t ret_alloc = alloc_pages_range(caller, incpgnum, &frm_lst);
-  if (ret_alloc != 0)
-    return (addr_t)-1;
-
-  /* it leaves the case of memory is enough but half in ram, half in swap
-   * do the swaping all to swapper to get the all in ram */
-  addr_t result = vmap_page_range(caller, mapstart, incpgnum, frm_lst, ret_rg);
-  return finish_ram_mapping(caller->krnl->mram, frm_lst, result);
+  return map_ram_range(caller, caller->mm, astart, aend, mapstart, incpgnum, ret_rg);
 }
 
 addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart,
                      int incpgnum, struct vm_rg_struct *ret_rg)
 {
-  if (caller == NULL || caller->krnl == NULL ||
-      !ram_range_fits(caller->krnl->mm, astart, aend, mapstart, incpgnum, ret_rg))
+  if (caller == NULL || caller->krnl == NULL)
     return (addr_t)-1;
-
-  struct framephy_struct *frm_lst = NULL;
-  if (alloc_pages_range(caller, incpgnum, &frm_lst) != 0)
-    return (addr_t)-1;
-
-  addr_t result = map_page_range(caller->krnl->mm, mapstart, incpgnum, frm_lst, ret_rg);
-  return finish_ram_mapping(caller->krnl->mram, frm_lst, result);
+  return map_ram_range(caller, caller->krnl->mm, astart, aend, mapstart, incpgnum, ret_rg);
 }
 
 /* Swap copy content page from source frame to destination frame
@@ -674,6 +676,71 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
   mm->pgd = pgd;
   mm->mmap = vma0;
 
+  return 0;
+}
+
+static int release_pte_backing(addr_t entry, struct krnl_t *krnl)
+{
+  if (entry & PAGING_PTE_SWAPPED_MASK) {
+    addr_t device_id = PAGING_PTE_SWPTYP(entry);
+    if (device_id >= PAGING_MAX_MMSWP || krnl->mswp == NULL || krnl->mswp[device_id] == NULL)
+      return -1;
+    return MEMPHY_put_freefp(krnl->mswp[device_id], PAGING_PTE_SWP(entry));
+  }
+  if (PAGING_PAGE_PRESENT(entry)) {
+    if (krnl->mram == NULL)
+      return -1;
+    return MEMPHY_put_freefp(krnl->mram, PAGING_FPN(entry));
+  }
+  return 0;
+}
+
+static int destroy_page_table(addr_t *table, int level, struct krnl_t *krnl)
+{
+  int result = 0;
+  for (size_t index = 0; index < PAGING64_MAX_PGN; index++) {
+    addr_t entry = table[index];
+    if (entry == 0)
+      continue;
+
+    int released = level == 4
+      ? release_pte_backing(entry, krnl)
+      : destroy_page_table((addr_t *)(uintptr_t)entry, level + 1, krnl);
+    if (released == 0)
+      table[index] = 0;
+    else
+      result = -1;
+  }
+  if (result == 0)
+    free(table);
+  return result;
+}
+
+int destroy_mm(struct mm_struct *mm, struct krnl_t *krnl)
+{
+  if (mm == NULL || krnl == NULL)
+    return -1;
+
+  /* Failed leaves remain reachable. Successful releases are not retried. */
+  if (mm->pgd != NULL && destroy_page_table(mm->pgd, 0, krnl) != 0)
+    return -1;
+
+  struct vm_area_struct *vma = mm->mmap;
+  while (vma != NULL) {
+    struct vm_rg_struct *region = vma->vm_freerg_list;
+    while (region != NULL) {
+      struct vm_rg_struct *next = region->rg_next;
+      free(region);
+      region = next;
+    }
+
+    struct vm_area_struct *next = vma->vm_next;
+    free(vma);
+    vma = next;
+  }
+  free_page_nodes(mm->fifo_pgn);
+  free(mm->kcpooltbl);
+  *mm = (struct mm_struct){0};
   return 0;
 }
 
