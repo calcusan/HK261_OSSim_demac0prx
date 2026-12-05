@@ -24,6 +24,7 @@
  */
 
 #ifdef MM64
+#define PAGING64_LEVELS 5
 #define ADDR_TYPE uint64_t
 #else
 #define ADDR_TYPE uint32_t
@@ -106,6 +107,9 @@ struct mm_struct {
    addr_t *pud;
    addr_t *pmd;
    addr_t *pt;
+
+   /* Completed PTE lookups grouped by the number of entries read, from 1 to 5. */
+   uint64_t pte_lookups_by_depth[PAGING64_LEVELS];
 #else
    uint32_t *pgd;
 #endif

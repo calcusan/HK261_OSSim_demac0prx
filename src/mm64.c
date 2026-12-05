@@ -14,6 +14,7 @@
  */
 
 #include "mm64.h"
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <time.h>
@@ -126,6 +127,7 @@ struct pte_walk_result {
   addr_t *parent_entry;
   addr_t *new_tables[4];
   int first_level;
+  unsigned int parent_reads;
 };
 
 static addr_t *allocate_page_table(void)
@@ -171,6 +173,7 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
   addr_t index[5];
   result->pte = NULL;
   result->parent_entry = NULL;
+  result->parent_reads = 0;
 
   if (mm == NULL || mm->pgd == NULL)
     return -1;
@@ -184,14 +187,16 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
   addr_t *table = mm->pgd;
   for (int level = 0; level < 4; level++) {
     addr_t *entry = &table[index[level]];
-    if (*entry == 0) {
+    addr_t next = *entry;
+    result->parent_reads++;
+    if (next == 0) {
       if (!create_tables)
         return 0;
 
       return create_pte_branch(entry, index, level, result);
     }
 
-    table = (addr_t *)(uintptr_t)*entry;
+    table = (addr_t *)(uintptr_t)next;
   }
 
   result->pte = &table[index[4]];
@@ -248,13 +253,14 @@ addr_t pte_get_entry(struct mm_struct *mm, addr_t pgn, struct pcb_t *caller)
 {
   (void)caller;
 
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
   struct pte_walk_result result;
-  if (walk_to_pte(mm, pgn, 0, &result) != 0 || result.pte == NULL)
+  if (walk_to_pte(mm, pgn, 0, &result) != 0)
     return 0;
 
-  return *result.pte;
+  addr_t entry = result.pte != NULL ? *result.pte : 0;
+  unsigned int reads = result.parent_reads + (result.pte != NULL);
+  __atomic_fetch_add(&mm->pte_lookups_by_depth[reads - 1], 1, __ATOMIC_RELAXED);
+  return entry;
 }
 
 /* Set PTE page table entry
@@ -630,6 +636,8 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
   mm->pud = NULL;
   mm->pmd = NULL;
   mm->pt = NULL;
+  for (size_t level = 0; level < PAGING64_LEVELS; level++)
+    mm->pte_lookups_by_depth[level] = 0;
   mm->mmap = NULL;
   mm->fifo_pgn = NULL;
   mm->kcpooltbl = NULL;
@@ -861,7 +869,7 @@ int print_list_pgn(struct pgn_t *ip)
 }
 
 static void print_pgtbl_level(const addr_t *table, int level, addr_t prefix,
-                             addr_t first_byte, addr_t last_byte)
+                             addr_t first_byte, addr_t last_byte, size_t *table_counts)
 {
   static const unsigned int shifts[] = {
     PAGING64_ADDR_PGD_LOBIT,
@@ -872,6 +880,9 @@ static void print_pgtbl_level(const addr_t *table, int level, addr_t prefix,
   };
   unsigned int shift = shifts[level];
   addr_t entry_mask = ((addr_t)1 << shift) - 1;
+
+  if (table_counts != NULL)
+    table_counts[level]++;
 
   for (size_t index = 0; index < PAGING64_TABLE_ENTRIES; index++) {
     addr_t va = prefix | ((addr_t)index << shift);
@@ -891,25 +902,40 @@ static void print_pgtbl_level(const addr_t *table, int level, addr_t prefix,
              (unsigned long long)va, (unsigned long long)entry);
     } else {
       print_pgtbl_level((const addr_t *)(uintptr_t)entry, level + 1, va,
-                        first_byte, last_byte);
+                        first_byte, last_byte, table_counts);
     }
   }
 }
 
 int print_pgtbl(struct pcb_t *caller, addr_t start, addr_t end)
 {
-//addr_t pgn = ...
-//addr_t pgit = ...
-//struct mm_struct *mm = ...
-  /* TODO traverse the page map and dump the page directory entries */
   if (caller == NULL || caller->mm == NULL || caller->mm->pgd == NULL ||
       end < start)
     return -1;
   if (start == end)
     return 0;
 
-  addr_t last_byte = (start == 0 && end == (addr_t)-1) ? end : end - 1;
-  print_pgtbl_level(caller->mm->pgd, 0, 0, start, last_byte);
+  struct mm_struct *mm = caller->mm;
+  int full_dump = start == 0 && end == (addr_t)-1;
+  size_t table_counts[PAGING64_LEVELS] = {0};
+  print_pgtbl_level(mm->pgd, 0, 0, start, full_dump ? end : end - 1,
+                    full_dump ? table_counts : NULL);
+  if (full_dump) {
+    size_t table_bytes = 0;
+    uint64_t lookup_walks = 0;
+    uint64_t lookup_reads = 0;
+    for (size_t level = 0; level < PAGING64_LEVELS; level++) {
+      table_bytes += table_counts[level] * PAGING64_TABLE_ENTRIES * sizeof(addr_t);
+      uint64_t walks = __atomic_load_n(&mm->pte_lookups_by_depth[level], __ATOMIC_RELAXED);
+      lookup_walks += walks;
+      lookup_reads += walks * (level + 1);
+    }
+
+    printf("[MM64] pid=%" PRIu32 " tables PGD=%zu P4D=%zu PUD=%zu PMD=%zu PT=%zu"
+           " bytes=%zu lookup_walks=%" PRIu64 " lookup_entry_reads=%" PRIu64 "\n",
+           caller->pid, table_counts[0], table_counts[1], table_counts[2],
+           table_counts[3], table_counts[4], table_bytes, lookup_walks, lookup_reads);
+  }
   return 0;
 }
 
