@@ -31,7 +31,7 @@ void __wrap_free(void *ptr)
   __real_free(ptr);
 }
 
-/* These link the swap helper. Initialization must never call them. */
+/* Link-only stubs. Any frame access fails the initialization test. */
 int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
   (void)mp;
@@ -365,7 +365,6 @@ int main(void)
   assert(kernel_mm.mmap != process_mm.mmap);
   assert(live_allocations == 6);
 
-  /* The test owns the two empty roots and VMAs. */
   free_test_vma(kernel_mm.mmap);
   free(kernel_mm.pgd);
   free_test_vma(process_mm.mmap);

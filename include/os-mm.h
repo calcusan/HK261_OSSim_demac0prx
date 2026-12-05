@@ -116,7 +116,7 @@ struct mm_struct {
 
    struct vm_area_struct *mmap;
 
-   /* Currently we support a fixed number of symbol */
+   /* Fixed-size region symbol table. */
    struct vm_rg_struct symrgtbl[PAGING_MAX_SYMTBL_SZ];
 
    /* list of free page */
