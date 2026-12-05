@@ -17,8 +17,6 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <time.h>
-#include <stdlib.h>
 
 #if defined(MM64)
 
@@ -127,7 +125,7 @@ struct pte_walk_result {
   addr_t *parent_entry;
   addr_t *new_tables[4];
   int first_level;
-  unsigned int parent_reads;
+  unsigned int lookup_reads;
 };
 
 static addr_t *allocate_page_table(void)
@@ -173,7 +171,6 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
   addr_t index[5];
   result->pte = NULL;
   result->parent_entry = NULL;
-  result->parent_reads = 0;
 
   if (mm == NULL || mm->pgd == NULL)
     return -1;
@@ -188,10 +185,11 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
   for (int level = 0; level < 4; level++) {
     addr_t *entry = &table[index[level]];
     addr_t next = *entry;
-    result->parent_reads++;
     if (next == 0) {
-      if (!create_tables)
+      if (!create_tables) {
+        result->lookup_reads = level + 1;
         return 0;
+      }
 
       return create_pte_branch(entry, index, level, result);
     }
@@ -200,6 +198,7 @@ static int walk_to_pte(struct mm_struct *mm, addr_t pgn, int create_tables,
   }
 
   result->pte = &table[index[4]];
+  result->lookup_reads = PAGING64_LEVELS;
   return 0;
 }
 
@@ -220,8 +219,6 @@ int pte_set_swap(struct pcb_t *caller, addr_t pgn, int swptyp, addr_t swpoff)
     return -1;
   CLRBIT(value, PAGING_PTE_PRESENT_MASK);
 
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
   return pte_set_entry(caller->mm, pgn, value, caller);
 }
 
@@ -237,8 +234,6 @@ int pte_set_fpn(struct mm_struct *mm, addr_t pgn, addr_t fpn, struct pcb_t *call
   if (init_pte(&value, 1, fpn, 0, 0, 0, 0) != 0)
     return -1;
 
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
   return pte_set_entry(mm, pgn, value, caller);
 }
 
@@ -258,8 +253,7 @@ addr_t pte_get_entry(struct mm_struct *mm, addr_t pgn, struct pcb_t *caller)
     return 0;
 
   addr_t entry = result.pte != NULL ? *result.pte : 0;
-  unsigned int reads = result.parent_reads + (result.pte != NULL);
-  __atomic_fetch_add(&mm->pte_lookups_by_depth[reads - 1], 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&mm->pte_lookups_by_depth[result.lookup_reads - 1], 1, __ATOMIC_RELAXED);
   return entry;
 }
 
@@ -272,8 +266,6 @@ int pte_set_entry(struct mm_struct *mm, addr_t pgn, uint64_t pte_val, struct pcb
 {
   (void)caller;
 
-  /* Get value from the system */
-  /* TODO Perform multi-level page mapping */
   struct pte_walk_result result;
   if (walk_to_pte(mm, pgn, pte_val != 0, &result) != 0)
     return -1;
@@ -369,31 +361,10 @@ static addr_t map_page_range(struct mm_struct *mm, addr_t addr, int pgnum,
   return 0;
 }
 
-/*
- * vmap_page_range - map a range of page at aligned address
- */
-addr_t vmap_page_range(struct pcb_t *caller,           // process call
-                    addr_t addr,                       // start address which is aligned to pagesz // start
-                    int pgnum,                      // num of mapping page
-                    struct framephy_struct *frames, // list of the mapped frames
-                    struct vm_rg_struct *ret_rg)    // return mapped region, the real mapped fp
-{                                                   // no guarantee all given pages are mapped
-//struct framephy_struct *fpit;
-//int pgit = 0;
-//addr_t pgn;
-
-  /* TODO: update the rg_end and rg_start of ret_rg
-  //ret_rg->rg_end =  ....
-  //ret_rg->rg_start = ...
-  //ret_rg->vmaid = ...
-  */
-
-  /* TODO map range of frame to address space
-   *      [addr to addr + pgnum*PAGING_PAGESZ
-   *      in page table caller->krnl->mm->pgd,
-   *                    caller->krnl->mm->pud...
-   *                    ...
-   */
+/* Map the supplied frames into the process's address space. */
+addr_t vmap_page_range(struct pcb_t *caller, addr_t addr, int pgnum,
+                       struct framephy_struct *frames, struct vm_rg_struct *ret_rg)
+{
   if (caller == NULL)
     return (addr_t)-1;
 
@@ -434,36 +405,24 @@ enum { RAM_OUT_OF_FRAMES = -3000 };
 
 addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_struct **frm_lst)
 {
-  //addr_t fpn;
-  //int pgit;
-  //struct framephy_struct *newfp_str = NULL;
-  //struct framephy_struct **cur = frm_lst;
-
   if (frm_lst == NULL)
     return (addr_t)-1;
   *frm_lst = NULL;
   if (caller == NULL || caller->krnl == NULL || caller->krnl->mram == NULL || req_pgnum <= 0)
     return (addr_t)-1;
 
-  /* TODO: allocate the page
-  //caller-> ...
-  //frm_lst-> ...
-  */
   struct memphy_struct *ram = caller->krnl->mram;
   struct framephy_struct *head = NULL;
   struct framephy_struct *tail = NULL;
   int error = -1;
   int acquired;
   for (acquired = 0; acquired < req_pgnum; acquired++) {
-    // TODO: allocate the page
     struct framephy_struct *frame = malloc(sizeof(*frame));
     if (frame == NULL)
       break;
 
     addr_t fpn = (addr_t)-1;
     if (MEMPHY_get_freefp(ram, &fpn) != 0) {
-      /* Out of memory */
-      // TODO: ERROR CODE of obtaining somes but not enough frames
       error = RAM_OUT_OF_FRAMES;
       free(frame);
       break;
@@ -490,7 +449,6 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum, struct framephy_st
   }
 
   *frm_lst = head;
-  /* End TODO */
   return 0;
 }
 
@@ -588,8 +546,6 @@ addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t ma
 int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
                    struct memphy_struct *mpdst, addr_t dstfpn)
 {
-  int cellidx;
-  addr_t addrsrc, addrdst;
   if (mpsrc == NULL || mpdst == NULL ||
       mpsrc->storage == NULL || mpdst->storage == NULL ||
       mpsrc->maxsz < PAGING64_PAGESZ || mpdst->maxsz < PAGING64_PAGESZ)
@@ -598,22 +554,12 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
       dstfpn >= (addr_t)(mpdst->maxsz / PAGING64_PAGESZ))
     return -1;
 
-#ifdef MM64
-  for (cellidx = 0; cellidx < PAGING64_PAGESZ; cellidx++)
-  {
-    addrsrc = srcfpn * PAGING64_PAGESZ + cellidx;
-    addrdst = dstfpn * PAGING64_PAGESZ + cellidx;
-#else
-  for (cellidx = 0; cellidx < PAGING64_PAGESZ; cellidx++)
-  {
-    addrsrc = srcfpn * PAGING64_PAGESZ + cellidx;
-    addrdst = dstfpn * PAGING64_PAGESZ + cellidx;
-#endif
-
+  addr_t src = srcfpn * PAGING64_PAGESZ;
+  addr_t dst = dstfpn * PAGING64_PAGESZ;
+  for (addr_t offset = 0; offset < PAGING64_PAGESZ; offset++) {
     BYTE data;
-    if (MEMPHY_read(mpsrc, addrsrc, &data) != 0)
-      return -1;
-    if (MEMPHY_write(mpdst, addrdst, data) != 0)
+    if (MEMPHY_read(mpsrc, src + offset, &data) != 0 ||
+        MEMPHY_write(mpdst, dst + offset, data) != 0)
       return -1;
   }
 
@@ -631,66 +577,34 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
     return -1;
   }
 
-  mm->pgd = NULL;
-  mm->p4d = NULL;
-  mm->pud = NULL;
-  mm->pmd = NULL;
-  mm->pt = NULL;
-  for (size_t level = 0; level < PAGING64_LEVELS; level++)
-    mm->pte_lookups_by_depth[level] = 0;
-  mm->mmap = NULL;
-  mm->fifo_pgn = NULL;
-  mm->kcpooltbl = NULL;
-  for (int i = 0; i < PAGING_MAX_SYMTBL_SZ; i++) {
-    mm->symrgtbl[i].vmaid = 0;
-    mm->symrgtbl[i].rg_start = 0;
-    mm->symrgtbl[i].rg_end = 0;
-    mm->symrgtbl[i].rg_next = NULL;
-  }
+  *mm = (struct mm_struct){0};
 
   struct vm_area_struct *vma0 = malloc(sizeof(struct vm_area_struct));
   if (vma0 == NULL) {
     return -1;
   }
 
-  /* TODO init page table directory */
-   //mm->pgd = ...
-   //mm->p4d = ...
-   //mm->pud = ...
-   //mm->pmd = ...
-   //mm->pt = ...
   addr_t *pgd = allocate_page_table();
   if (pgd == NULL) {
     free(vma0);
     return -1;
   }
 
-  /* By default the owner comes with at least one vma */
-  vma0->vm_id = 0;
-  vma0->vm_start = caller == NULL ? PAGING64_KERNEL_HEAP_START : 0;
-  vma0->vm_end = vma0->vm_start;
-  vma0->sbrk = vma0->vm_start;
-  vma0->vm_freerg_list = NULL;
-  struct vm_rg_struct *first_rg = init_vm_rg(vma0->vm_start, vma0->vm_end);
+  addr_t start = caller == NULL ? PAGING64_KERNEL_HEAP_START : 0;
+  struct vm_rg_struct *first_rg = init_vm_rg(start, start);
   if (first_rg == NULL) {
     free(vma0);
     free(pgd);
     return -1;
   }
-  enlist_vm_rg_node(&vma0->vm_freerg_list, first_rg);
 
-  /* TODO update VMA0 next */
-  // vma0->next = ...
-  vma0->vm_next = NULL;
-
-  /* Point vma owner backward */
-  //vma0->vm_mm = mm;
-  vma0->vm_mm = mm;
-
-  /* TODO: update mmap */
-  //mm->mmap = ...
-  //mm->symrgtbl = ...
-  //mm->kcpooltbl
+  *vma0 = (struct vm_area_struct){
+    .vm_start = start,
+    .vm_end = start,
+    .sbrk = start,
+    .vm_mm = mm,
+    .vm_freerg_list = first_rg,
+  };
   mm->pgd = pgd;
   mm->mmap = vma0;
 
