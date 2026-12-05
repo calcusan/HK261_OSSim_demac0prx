@@ -62,6 +62,7 @@ struct dma_req {
     uint32_t pid;
     uint64_t src, dst, len;
     int result;
+    bool collect_by_pid;
     unsigned long seq;         /* FIFO order */
     void *mram;                /* struct memphy_struct* or NULL = bank */
     uint64_t mem_size;
@@ -106,15 +107,15 @@ static void release_slot(int slot)
     g_req[slot].gen = (g_req[slot].gen % 1000000) + 1;
 }
 
-/* Free slot, reclaiming the oldest finished-but-uncollected one if the
- * table is full. Caller holds g_lock. */
+/* Successful fire-and-forget requests may be collected by PID or reused.
+ * Explicit tickets and failure results remain available to their waiters. */
 static int alloc_slot(void)
 {
     int victim = -1;
     for (int i = 0; i < DMA_MAX_REQUESTS; i++) {
         if (g_req[i].state == DMA_ST_FREE)
             return i;
-        if ((g_req[i].state == DMA_ST_DONE || g_req[i].state == DMA_ST_ERROR) &&
+        if (g_req[i].state == DMA_ST_DONE && g_req[i].collect_by_pid &&
             (victim < 0 || g_req[i].seq < g_req[victim].seq))
             victim = i;
     }
@@ -351,7 +352,8 @@ extern "C" void dma_engine_run(void)
 /*  Request API                                                        */
 /* ================================================================== */
 
-extern "C" int dma_submit(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length)
+static int submit_request(struct pcb_t *caller, uint64_t source, uint64_t destination,
+                          uint64_t length, bool collect_by_pid)
 {
     void *mram;
     uint64_t size;
@@ -364,6 +366,10 @@ extern "C" int dma_submit(struct pcb_t *caller, uint64_t source, uint64_t destin
         return v;
 
     pthread_mutex_lock(&g_lock);
+    if (g_stop) {
+        pthread_mutex_unlock(&g_lock);
+        return DMA_ERR_NOENGINE;
+    }
     int slot = alloc_slot();
     if (slot < 0) {
         pthread_mutex_unlock(&g_lock);
@@ -378,6 +384,7 @@ extern "C" int dma_submit(struct pcb_t *caller, uint64_t source, uint64_t destin
     r->dst = destination;
     r->len = length;
     r->result = DMA_OK;
+    r->collect_by_pid = collect_by_pid;
     r->seq = ++g_seq;
     r->mram = mram;
     r->mem_size = size;
@@ -388,9 +395,14 @@ extern "C" int dma_submit(struct pcb_t *caller, uint64_t source, uint64_t destin
     return ticket;
 }
 
+extern "C" int dma_submit(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length)
+{
+    return submit_request(caller, source, destination, length, false);
+}
+
 extern "C" int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length)
 {
-    int t = dma_submit(caller, source, destination, length);
+    int t = submit_request(caller, source, destination, length, true);
     if (t < 0)
         return t;
     printf("[DMA] pid %u: request accepted as ticket %d (src=0x%llx dst=0x%llx len=%llu), CPU continues\n",
@@ -414,6 +426,34 @@ static int unfinished(int slot)
     return g_req[slot].state == DMA_ST_PENDING || g_req[slot].state == DMA_ST_RUNNING;
 }
 
+static bool regions_overlap(uint64_t first, uint64_t first_len,
+                            uint64_t second, uint64_t second_len)
+{
+    if (first <= second)
+        return second - first < first_len;
+    return first - second < second_len;
+}
+
+extern "C" int dma_frame_busy(struct memphy_struct *ram, uint64_t address, uint64_t length)
+{
+    if (ram == NULL || length == 0)
+        return 0;
+
+    int busy = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < DMA_MAX_REQUESTS; i++) {
+        const struct dma_req &request = g_req[i];
+        if (request.mram == ram && unfinished(i) &&
+            (regions_overlap(address, length, request.src, request.len) ||
+             regions_overlap(address, length, request.dst, request.len))) {
+            busy = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return busy;
+}
+
 /* Wait on g_done_cv for up to 100 ms. Returns 1 if the engine looks
  * absent for ~5 s (so callers do not hang forever). Caller holds g_lock. */
 static int wait_tick(int *idle_ticks)
@@ -433,6 +473,50 @@ static int wait_tick(int *idle_ticks)
     return 0;
 }
 
+/* A CPU access conflicts with a transfer when it touches the destination,
+ * or writes the source. Caller holds g_lock. */
+static bool access_conflicts(int i, const void *ram, uint64_t address,
+                             uint64_t length, int is_write)
+{
+    const struct dma_req &r = g_req[i];
+    if (r.mram != ram || !unfinished(i))
+        return false;
+    if (regions_overlap(address, length, r.dst, r.len))
+        return true;
+    return is_write && regions_overlap(address, length, r.src, r.len);
+}
+
+extern "C" int dma_wait_range(struct memphy_struct *ram, uint64_t address,
+                              uint64_t length, int is_write)
+{
+    if (ram == NULL || length == 0)
+        return DMA_OK;
+
+    int idle = 0, announced = 0;
+    pthread_mutex_lock(&g_lock);
+    for (;;) {
+        int busy = -1;
+        for (int i = 0; i < DMA_MAX_REQUESTS && busy < 0; i++)
+            if (access_conflicts(i, ram, address, length, is_write))
+                busy = i;
+        if (busy < 0)
+            break;
+        if (!announced) {
+            printf("[DMA] CPU %s at 0x%llx waits: ticket %d (pid %u) is still copying there\n",
+                   is_write ? "write" : "read", (unsigned long long)address,
+                   make_ticket(busy), g_req[busy].pid);
+            fflush(stdout);
+            announced = 1;
+        }
+        if (wait_tick(&idle)) {
+            pthread_mutex_unlock(&g_lock);
+            return DMA_ERR_NOENGINE;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return DMA_OK;
+}
+
 extern "C" int dma_wait(int ticket)
 {
     int idle = 0;
@@ -446,6 +530,10 @@ extern "C" int dma_wait(int ticket)
         if (wait_tick(&idle)) {
             pthread_mutex_unlock(&g_lock);
             return DMA_ERR_NOENGINE;
+        }
+        if (ticket_slot(ticket) != slot) {
+            pthread_mutex_unlock(&g_lock);
+            return DMA_ERR_TICKET;
         }
     }
     int rc = g_req[slot].result;

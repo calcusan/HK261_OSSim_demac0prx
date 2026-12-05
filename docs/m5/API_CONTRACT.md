@@ -1,12 +1,12 @@
 # API-CONTRACT — M5 (DMA co-processor)
 
-> Owner: **M5**. Phiên bản: 1.1 (02/12/2026) — `do_dma()` trả 0 khi đã nhận yêu cầu, khớp với `libmem.c` đang có trên `main`.
+> Owner: **M5**. Phiên bản: 1.3 (05/12/2026, dựa trên `main` f3f22e9) — thêm `dma_wait_range()` cho bất đồng bộ thật, gộp các cải tiến M3 từng làm trong file M5 (`dma_frame_busy`, thu hồi yêu cầu theo PID, từ chối sau khi engine dừng). 1.1 (02/12/2026) — `do_dma()` trả 0 khi đã nhận yêu cầu, khớp với `libmem.c` đang có trên `main`.
 > Các thành viên khác **chỉ gọi** API dưới đây, không sửa file của M5. Cần đổi gì thì mở issue cho M5.
 
 ## 0. Tóm tắt cho người bận
 
-- **M4:** `libmem_dma_memcpy()` trên `main` **dùng được ngay, không cần sửa**: `do_dma()` trả 0 khi đã nhận yêu cầu (chạy bất đồng bộ), số âm khi lỗi. Chỉ cần thêm `dma_wait_pid(caller->pid)` ở đầu `__free()`, và thống nhất kích thước trang (xem §6).
-- **M1:** trong `os.c`, thân `co_processor()` chỉ cần gọi `dma_engine_run();`. Sau khi join các CPU và loader, gọi `dma_engine_stop(); pthread_join(*dma, NULL);`. Trước `free(proc)` của process đã xong, gọi `dma_wait_pid(proc->pid);`. **`Makefile` không cần sửa.**
+- **M1 (gấp):** `main` chưa khởi động thread DMA. Áp `gui_M1/m1_os_dma.patch` (3 chỗ trong `os.c`, §5). **`Makefile` không cần sửa.**
+- **M4:** áp `gui_M4/m4_libmem_async.patch` (3 chỗ trong `libmem.c`, §6), để CPU chạy tiếp sau `dma_memcpy` thay vì đứng chờ.
 - **M2:** `MEMPHY_read`/`MEMPHY_write` sẽ được thread DMA gọi song song với thread CPU, nên cần kiểm tra `addr < maxsz` và có khóa.
 - **M3:** DMA **không đi qua MMU**. Hàm dịch địa chỉ phải trả về địa chỉ byte vật lý `fpn * 4096 + offset`.
 
@@ -64,6 +64,9 @@ int dma_poll(int ticket);            /* DMA_ST_PENDING/RUNNING/DONE/ERROR       
 int dma_wait(int ticket);            /* chặn tới khi xong; DMA_OK hoặc DMA_ERR_*   */
 int dma_wait_pid(uint32_t pid);      /* chặn tới khi mọi yêu cầu của pid xong      */
 int dma_pending_pid(uint32_t pid);   /* số yêu cầu chưa xong                       */
+int dma_frame_busy(struct memphy_struct *ram, uint64_t pa, uint64_t len);   /* vùng có đang được DMA dùng?  */
+int dma_wait_range(struct memphy_struct *ram, uint64_t pa, uint64_t len, int is_write);
+                     /* chỉ chờ khi CPU đọc vùng ĐÍCH, hoặc ghi vùng NGUỒN/ĐÍCH đang chép */
 int dma_copy_sync(struct pcb_t *caller, uint64_t src_pa, uint64_t dst_pa, uint64_t len);
 const char *dma_strerror(int code);
 ```
@@ -86,7 +89,9 @@ const char *dma_strerror(int code);
 3. Độ dài không bị giới hạn bởi chip: engine tự cắt thành các khúc `DMA_CHUNK_BYTES = 4096` byte.
 4. Độ dài lẻ (không chia hết cho 4) vẫn an toàn: bus bỏ những byte chip ghi lố ra ngoài `[dst, dst+len)`.
 
-## 5. Việc của M1 (`src/os.c`) — đoạn mẫu để M1 dán vào file của mình
+## 5. Việc của M1 (`src/os.c`) — bắt buộc để DMA chạy trong `./os`
+
+Trên `main` hiện tại, `co_processor()` chỉ khởi tạo chip rồi thoát, nên mỗi lệnh `dma_memcpy` chờ khoảng 5 giây rồi báo lỗi. Patch kèm theo: `gui_M1/m1_os_dma.patch`. Có 3 chỗ:
 
 ```c
 #include "dma.h"
@@ -98,51 +103,33 @@ static void * co_processor(void *arg) {
 }
 ```
 
-Trong `main()`, sau khi join xong các CPU và loader:
+Trong `main()`, giữa `pthread_join(ld, NULL);` và `pthread_join(*dma, NULL);` (dòng join DMA đã có sẵn):
 
 ```c
-	for (i = 0; i < num_cpus; i++) {
-		pthread_join(cpu[i], NULL);
-	}
 	pthread_join(ld, NULL);
-
 	dma_engine_stop();          /* finish queued transfers, cleanup RTL, close rtl_trace.vcd */
 	pthread_join(*dma, NULL);
-
-	/* Stop timer */
-	stop_timer();
 ```
 
-Trong `cpu_routine()`, khi process đã chạy xong:
+Trong `cpu_routine()`, khi process đã xong, trước khi giải phóng PCB:
 
 ```c
-		}else if (proc->pc == proc->code->size) {
-			/* The porcess has finish it job */
-			printf("\tCPU %d: Processed %2d has finished\n", id ,proc->pid);
 			dma_wait_pid(proc->pid);     /* no DMA may still target its memory */
+			free(proc->page_table);
 			free(proc);
 ```
 
-- Thread co-processor có thể được tạo **sau** các CPU (thứ tự hiện tại trong `os.c`). Yêu cầu gửi sớm sẽ nằm chờ trong hàng đợi; điều này đã được test (H1).
-- Muốn **thấy rõ** tính bất đồng bộ khi demo, chạy chip chậm lại: `DMA_CYCLE_DELAY_US=200 ./os os_2_singleCPU_mlq_paging`. Mỗi chu kỳ clock của chip sẽ ngủ 200 µs, nên log của CPU và `[DMA]` xen kẽ nhau. Không đặt biến này thì DMA chạy hết tốc độ.
+Thread co-processor có thể được tạo sau các CPU. Yêu cầu gửi sớm sẽ nằm chờ trong hàng đợi (đã test). Muốn thấy rõ tính bất đồng bộ khi demo: `DMA_CYCLE_DELAY_US=500 ./os test_m5_async`.
 
-## 6. Việc của M4 (`src/libmem.c`)
+## 6. Việc của M4 (`src/libmem.c`) — bất đồng bộ thật (1 điểm)
 
-`libmem_dma_memcpy()` trên `main` (commit `2a7bc32`) đã làm đúng phần việc phía CPU: tìm region (user hoặc kmalloc), kiểm tra biên, cắt theo trang, dịch sang địa chỉ vật lý, rồi gọi `do_dma()` và coi `!= 0` là lỗi. Với contract 1.1, `do_dma()` trả 0 khi nhận yêu cầu, nên **code đó chạy được ngay và tự trở thành bất đồng bộ**. Có thể xóa dòng chú thích "shortcut: waits for each do_dma to return".
+`libmem_dma_memcpy()` trên `main` đã đúng phía CPU: tìm region, kiểm tra biên, cắt theo trang 4096 byte, dịch sang địa chỉ vật lý và gọi `do_dma()`. Nhưng cuối hàm lại gọi `dma_wait_pid()`, nên CPU vẫn đứng chờ DMA chép xong. Patch kèm theo: `gui_M4/m4_libmem_async.patch`. Có 3 chỗ:
 
-Còn hai việc:
+1. `pg_getval()`: sau khi tính `phyaddr`, trước syscall `SYSMEM_IO_READ`, gọi `dma_wait_range(caller->krnl->mram, phyaddr, 1, 0)`.
+2. `pg_setval()`: tương tự, trước `SYSMEM_IO_WRITE`, gọi `dma_wait_range(caller->krnl->mram, phyaddr, 1, 1)`.
+3. Cuối `libmem_dma_memcpy()`: chỉ gọi `dma_wait_pid()` khi có mảnh bị lỗi (`ret != 0`); trường hợp thành công thì trả về ngay.
 
-1. **Chờ DMA trước khi giải phóng** — thêm vào đầu `__free()` (hoặc `libfree()`):
-
-   ```c
-   #include "dma.h"
-   ...
-   dma_wait_pid(caller->pid);   /* no transfer may still use this region */
-   ```
-
-   Đừng gọi dòng này khi đang giữ `mmvm_lock` hay `kmm_lock`. Nếu `__free()` khóa ngay ở đầu, đặt dòng này **trước** `pthread_mutex_lock`.
-
-2. **Kích thước trang phải khớp với M2/M3.** `dma_phys()` tính `fpn * PAGING_PAGESZ + PAGING_OFFST(va)` với `PAGING_PAGESZ = 256` (macro 32-bit). Trong khi đó `init_memphy()` của M2, khi bật `MM64`, chia RAM thành frame **4096 byte**. Nếu `fpn` lấy từ danh sách frame của M2 mà nhân với 256, địa chỉ vật lý sẽ sai và DMA chép nhầm chỗ, **không báo lỗi gì**. Nhóm cần chốt một kích thước trang (đề xuất: `PAGING64_PAGESZ = 4096` khi `MM64`), rồi M3/M4 dùng chung bộ macro đó trong `pg_getpage`, `dma_phys` và phần paging.
+Mọi lệnh read/write/copy đều đi qua `pg_getval`/`pg_setval`, nên chúng tự chờ đúng lúc: chỉ khi chạm byte mà DMA còn đang chép. Lệnh `calc` và các vùng khác chạy tiếp ngay. Khi process kết thúc, `os.c` chờ bằng `dma_wait_pid()` (việc của M1). Gọi `dma_wait_range` trong lúc giữ `mmvm_lock`/`kmm_lock` vẫn an toàn, vì thread DMA không bao giờ lấy hai khóa đó.
 
 ## 7. Việc của M2 (`src/mm-memphy.c`)
 

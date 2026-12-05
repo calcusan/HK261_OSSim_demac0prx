@@ -1,4 +1,5 @@
 #ifndef MM_H
+#define MM_H
 
 #include "common.h"
 #include "bitops.h"
@@ -97,10 +98,23 @@ extern "C" {
 /* Extract SWAPTYPE */
 #define PAGING_PTE_SWPTYP(pte)  GETVAL(pte, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT)
 
-/* Memory range operator */
-/* TODO implement the INCLUDE and OVERLAP checking mechanism */
-#define INCLUDE(x1,x2,y1,y2) (0)
-#define OVERLAP(x1,x2,y1,y2) (0)
+/* Half-open address ranges. */
+static inline int paging_range_contains(addr_t outer_start, addr_t outer_end,
+                                        addr_t inner_start, addr_t inner_end)
+{
+  return outer_start <= inner_start && inner_start <= inner_end &&
+         inner_end <= outer_end;
+}
+
+static inline int paging_ranges_overlap(addr_t a_start, addr_t a_end,
+                                        addr_t b_start, addr_t b_end)
+{
+  return a_start < a_end && b_start < b_end &&
+         a_start < b_end && b_start < a_end;
+}
+
+#define INCLUDE(x1, x2, y1, y2) paging_range_contains((x1), (x2), (y1), (y2))
+#define OVERLAP(x1, x2, y1, y2) paging_ranges_overlap((x1), (x2), (y1), (y2))
 
 /* VM region prototypes */
 struct vm_rg_struct * init_vm_rg(addr_t rg_start, addr_t rg_end);
@@ -109,6 +123,7 @@ int enlist_pgn_node(struct pgn_t **pgnlist, addr_t pgn);
 int vmap_pgd_memset(struct pcb_t *caller, addr_t addr, int pgnum);
 addr_t vmap_page_range(struct pcb_t *caller, addr_t addr, int pgnum, 
                     struct framephy_struct *frames, struct vm_rg_struct *ret_rg);
+/* Map a VMA's pages. The reserved kernel heap is identified by its VMA base. */
 addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg);
 addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg);
 addr_t alloc_pages_range(struct pcb_t *caller, int incpgnum, struct framephy_struct **frm_lst);
@@ -143,6 +158,10 @@ int __free(struct pcb_t *caller, int vmaid, int rgid);
 int __read(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE *data);
 int __write(struct pcb_t *caller, int vmaid, int rgid, addr_t offset, BYTE value);
 int init_mm(struct mm_struct *mm, struct pcb_t *caller);
+#ifdef MM64
+/* Requires exclusive access to the mm and quiesced DMA. The caller owns mm itself. */
+int destroy_mm(struct mm_struct *mm, struct krnl_t *krnl);
+#endif
 
 /* VM prototypes */
 int pgalloc(struct pcb_t *proc, uint32_t size, uint32_t reg_index);

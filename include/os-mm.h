@@ -12,6 +12,7 @@
 #define OSMM_H
 
 #include <stdint.h>
+#include "os-cfg.h"
 
 #define MM_PAGING
 #define PAGING_MAX_MMSWP 4 /* max number of supported swapped space */
@@ -23,6 +24,7 @@
  */
 
 #ifdef MM64
+#define PAGING64_LEVELS 5
 #define ADDR_TYPE uint64_t
 #else
 #define ADDR_TYPE uint32_t
@@ -105,13 +107,16 @@ struct mm_struct {
    addr_t *pud;
    addr_t *pmd;
    addr_t *pt;
+
+   /* Completed PTE lookups grouped by the number of entries read, from 1 to 5. */
+   uint64_t pte_lookups_by_depth[PAGING64_LEVELS];
 #else
    uint32_t *pgd;
 #endif
 
    struct vm_area_struct *mmap;
 
-   /* Currently we support a fixed number of symbol */
+   /* Fixed-size region symbol table. */
    struct vm_rg_struct symrgtbl[PAGING_MAX_SYMTBL_SZ];
 
    /* list of free page */
