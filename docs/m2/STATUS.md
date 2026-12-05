@@ -71,12 +71,14 @@
 
 ### Test ID: T3-integration - small RAM configs
 - Owner: M2 / Nguyễn Đức Phi Long / 2452689
-- Commit tested: 
+- Commit tested: f3f22e9
 - Environment: Ubuntu 26.04.1 LTS (VMware VM), GCC 15.2.0, Verilator 5.032
-- Command 
-- Expected: 
-- Observed: 
-- Result: [ ] PASS [ ] FAIL [] BLOCKED (reason: )
+- Command (repo root, after `make`): `timeout 30 ./os os_1_mlq_paging_small_4K; echo $?` and the same with `os_1_mlq_paging_small_1K`
+- Expected: exit code is not 124 (hang) or 139 (crash). For `_small_1K` stderr shows
+  `init_memphy: size 2048 is smaller than one page (4096 bytes), no frame available`.
+  Processes that cannot get memory fail cleanly.- Expected:
+- Observed: `exit=0` from `os_1_mlq_paging_small_4K`; and `exit=1` from `os_1_mlq_paging_small_1K`
+- Result: [x] PASS [ ] FAIL [ ] BLOCKED
 
 ## 4. Environment notes
 - Unit tests: Windows 10/11, MSYS2 UCRT64, GCC 14.1.0 (native build is enough for P1/P2).
