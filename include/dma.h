@@ -34,6 +34,7 @@ extern "C" {
 
 /* Forward declaration */
 struct pcb_t;
+struct memphy_struct;
 
 /* ---------- Return codes (negative = error) ---------- */
 #define DMA_OK            0
@@ -119,6 +120,22 @@ int dma_wait_pid(uint32_t pid);
 
 /* Number of not-yet-finished requests of this pid. Non-blocking. */
 int dma_pending_pid(uint32_t pid);
+
+/* Whether a RAM byte range overlaps any pending or running transfer. */
+int dma_frame_busy(struct memphy_struct *ram, uint64_t address, uint64_t length);
+
+/*
+ * dma_wait_range - keep the CPU running until it touches memory that a
+ * transfer still owns. Blocks only while a pending/running transfer on
+ * `ram` conflicts with a CPU access to [address, address+length):
+ *   - any access (read or write) to a DESTINATION range, or
+ *   - a write (is_write != 0) to a SOURCE range.
+ * Reading a source range, or any unrelated byte, never waits.
+ * Return: DMA_OK, or DMA_ERR_NOENGINE if the engine is not running.
+ * Do not hold DMA-internal locks when calling; holding mmvm_lock/kmm_lock
+ * is safe (the engine never takes them).
+ */
+int dma_wait_range(struct memphy_struct *ram, uint64_t address, uint64_t length, int is_write);
 
 /* Synchronous helper = dma_submit + dma_wait. */
 int dma_copy_sync(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length);

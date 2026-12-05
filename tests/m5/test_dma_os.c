@@ -136,6 +136,23 @@ int main(void)
     memset(&nomem, 0, sizeof(nomem));
     check(dma_submit(&nomem, 0x0, 0x100, 4) == DMA_ERR_ARG, "process without krnl->mram -> DMA_ERR_ARG");
 
+    printf("\nH4 dma_wait_range: the CPU waits only for bytes a transfer still owns\n");
+    for (int i = 0; i < 65536; i++) wr(0x80000 + i, (uint8_t)(i * 13 + 7));
+    int tk = dma_submit(&early, 0x80000, 0x90000, 65536);
+    check(tk >= 0 && dma_wait_range(&mram, 0x70000, 64, 1) == DMA_OK,
+          "write to an unrelated range returns at once");
+    check(dma_wait_range(&mram, 0x80000, 16, 0) == DMA_OK,
+          "read of the source range is allowed during the copy");
+    check(dma_wait_range(&mram, 0x9FFF0, 16, 0) == DMA_OK && dma_poll(tk) == DMA_ST_DONE,
+          "read of the destination returns only after the copy is done");
+    ok = 1;
+    for (int i = 0; i < 65536; i++) if (rd(0x90000 + i) != (uint8_t)(i * 13 + 7)) ok = 0;
+    check(ok, "destination holds the copied bytes");
+    int tk2 = dma_submit(&early, 0x80000, 0xA0000, 65536);
+    check(tk2 >= 0 && dma_wait_range(&mram, 0x80010, 1, 1) == DMA_OK && dma_poll(tk2) == DMA_ST_DONE,
+          "write to the source returns only after the copy is done");
+    check(dma_wait(tk) == DMA_OK && dma_wait(tk2) == DMA_OK, "both tickets finished OK");
+
     dma_engine_stop();
     pthread_join(eng, NULL);
 
