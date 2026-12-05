@@ -18,7 +18,7 @@
  *   used_fp_list : frames handed out by MEMPHY_get_freefp()
  *   MEMPHY_put_freefp() only accepts a frame that is on used_fp_list, so
  *   double free and out-of-range frame numbers are rejected (-1).
- *   All list operations are protected by one file-static mutex.
+ *   Frame lists, byte access, and the sequential cursor share one mutex.
  */
 
 #include "mm.h"
@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Protects free_fp_list / used_fp_list of every MEMPHY device. */
+/* Shared by CPU accesses and the DMA bus callbacks. */
 static pthread_mutex_t memphy_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Max number of non-zero bytes printed by MEMPHY_dump() */
@@ -50,12 +50,34 @@ static int memphy_addr_ok(struct memphy_struct *mp, addr_t addr)
  */
 int MEMPHY_mv_csr(struct memphy_struct *mp, addr_t offset)
 {
+   pthread_mutex_lock(&memphy_lock);
    if (mp == NULL || mp->maxsz <= 0)
+   {
+      pthread_mutex_unlock(&memphy_lock);
       return -1;
+   }
 
    mp->cursor = (int)(offset % (addr_t)mp->maxsz);
+   pthread_mutex_unlock(&memphy_lock);
 
    return 0;
+}
+
+static int read_byte(struct memphy_struct *mp, addr_t addr, BYTE *value,
+                     int sequential_only)
+{
+   int result = -1;
+   pthread_mutex_lock(&memphy_lock);
+   if (value != NULL && memphy_addr_ok(mp, addr) &&
+       (!sequential_only || !mp->rdmflg))
+   {
+      if (!mp->rdmflg)
+         mp->cursor = (int)addr;
+      *value = mp->storage[addr];
+      result = 0;
+   }
+   pthread_mutex_unlock(&memphy_lock);
+   return result;
 }
 
 /*
@@ -66,19 +88,7 @@ int MEMPHY_mv_csr(struct memphy_struct *mp, addr_t offset)
  */
 int MEMPHY_seq_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
-   if (mp == NULL || value == NULL)
-      return -1;
-
-   if (mp->rdmflg)
-      return -1; /* Not compatible mode for sequential read */
-
-   if (!memphy_addr_ok(mp, addr))
-      return -1;
-
-   MEMPHY_mv_csr(mp, addr);
-   *value = (BYTE)mp->storage[addr];
-
-   return 0;
+   return read_byte(mp, addr, value, 1);
 }
 
 /*
@@ -89,18 +99,23 @@ int MEMPHY_seq_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
  */
 int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
-   if (mp == NULL || value == NULL)
-      return -1;
+   return read_byte(mp, addr, value, 0);
+}
 
-   if (!memphy_addr_ok(mp, addr))
-      return -1;
-
-   if (mp->rdmflg)
-      *value = mp->storage[addr];
-   else /* Sequential access device */
-      return MEMPHY_seq_read(mp, addr, value);
-
-   return 0;
+static int write_byte(struct memphy_struct *mp, addr_t addr, BYTE value,
+                      int sequential_only)
+{
+   int result = -1;
+   pthread_mutex_lock(&memphy_lock);
+   if (memphy_addr_ok(mp, addr) && (!sequential_only || !mp->rdmflg))
+   {
+      if (!mp->rdmflg)
+         mp->cursor = (int)addr;
+      mp->storage[addr] = value;
+      result = 0;
+   }
+   pthread_mutex_unlock(&memphy_lock);
+   return result;
 }
 
 /*
@@ -111,19 +126,7 @@ int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
  */
 int MEMPHY_seq_write(struct memphy_struct *mp, addr_t addr, BYTE value)
 {
-   if (mp == NULL)
-      return -1;
-
-   if (mp->rdmflg)
-      return -1; /* Not compatible mode for sequential write */
-
-   if (!memphy_addr_ok(mp, addr))
-      return -1;
-
-   MEMPHY_mv_csr(mp, addr);
-   mp->storage[addr] = value;
-
-   return 0;
+   return write_byte(mp, addr, value, 1);
 }
 
 /*
@@ -134,18 +137,7 @@ int MEMPHY_seq_write(struct memphy_struct *mp, addr_t addr, BYTE value)
  */
 int MEMPHY_write(struct memphy_struct *mp, addr_t addr, BYTE data)
 {
-   if (mp == NULL)
-      return -1;
-
-   if (!memphy_addr_ok(mp, addr))
-      return -1;
-
-   if (mp->rdmflg)
-      mp->storage[addr] = data;
-   else /* Sequential access device */
-      return MEMPHY_seq_write(mp, addr, data);
-
-   return 0;
+   return write_byte(mp, addr, data, 0);
 }
 
 /*
@@ -247,8 +239,6 @@ int MEMPHY_dump(struct memphy_struct *mp)
       nfree++;
    for (fp = mp->used_fp_list; fp != NULL; fp = fp->fp_next)
       nused++;
-   pthread_mutex_unlock(&memphy_lock);
-
    printf("===== PHYSICAL MEMORY DUMP =====\n");
    printf("size=%d bytes, mode=%s, free frames=%d, used frames=%d\n",
           mp->maxsz, mp->rdmflg ? "random" : "sequential", nfree, nused);
@@ -270,6 +260,7 @@ int MEMPHY_dump(struct memphy_struct *mp)
       }
    }
    printf("===== PHYSICAL MEMORY END-DUMP =====\n");
+   pthread_mutex_unlock(&memphy_lock);
 
    return 0;
 }
@@ -374,6 +365,33 @@ int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg)
    }
 
    return 0;
+}
+
+static void free_frame_nodes(struct framephy_struct *frame)
+{
+   while (frame != NULL)
+   {
+      struct framephy_struct *next = frame->fp_next;
+      free(frame);
+      frame = next;
+   }
+}
+
+void destroy_memphy(struct memphy_struct *mp)
+{
+   if (mp == NULL)
+      return;
+
+   pthread_mutex_lock(&memphy_lock);
+   BYTE *storage = mp->storage;
+   struct framephy_struct *free_frames = mp->free_fp_list;
+   struct framephy_struct *used_frames = mp->used_fp_list;
+   *mp = (struct memphy_struct){0};
+   pthread_mutex_unlock(&memphy_lock);
+
+   free(storage);
+   free_frame_nodes(free_frames);
+   free_frame_nodes(used_frames);
 }
 
 // #endif

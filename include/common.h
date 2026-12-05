@@ -115,6 +115,8 @@ struct pcb_t
 	uint32_t prio;
 #endif
 	struct mm_struct *mm;
+	/* Process-local KMALLOC handles backed by the shared kernel mm. */
+	struct vm_rg_struct *kernel_regions[PAGING_MAX_SYMTBL_SZ];
 	struct krnl_t *krnl;	
 	struct page_table_t *page_table; // Page table
 	uint32_t bp;			 // Break pointer
