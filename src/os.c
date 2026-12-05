@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "timer.h"
 #include "sched.h"
+#include "queue.h"
 #include "loader.h"
 #include "mm.h"
 #ifdef MM64
@@ -23,13 +24,14 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
 
 static int time_slot;
 static int num_cpus;
-static int done = 0;
+static atomic_bool loader_done = ATOMIC_VAR_INIT(false);
 static struct krnl_t os;
 
 #ifdef MM_PAGING
@@ -73,14 +75,17 @@ static void * cpu_routine(void * args) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
 			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
 		}else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+			if (proc->krnl != NULL && proc->krnl->running_list != NULL)
+				purgequeue(proc->krnl->running_list, proc);
+			if (proc->code != NULL) {
+				free(proc->code->text);
+				free(proc->code);
+			}
+			free(proc->page_table);
 			free(proc);
 			proc = get_proc();
 			time_left = 0;
@@ -93,7 +98,7 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Recheck process status after loading new process */
-		if (proc == NULL && done) {
+		if (proc == NULL && atomic_load(&loader_done)) {
 			/* No process to run, exit */
 			printf("\tCPU %d stopped\n", id);
 			break;
@@ -186,7 +191,7 @@ static void * ld_routine(void * args) {
 	}
 	free(ld_processes.path);
 	free(ld_processes.start_time);
-	done = 1;
+	atomic_store(&loader_done, true);
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }
@@ -197,10 +202,26 @@ static void read_config(const char * path) {
 		printf("Cannot find configure file at %s\n", path);
 		exit(1);
 	}
-	fscanf(file, "%d %d %d\n", &time_slot, &num_cpus, &num_processes);
+	if (fscanf(file, "%d %d %d\n", &time_slot, &num_cpus, &num_processes) != 3) {
+		fprintf(stderr, "Malformed configuration header: '%s'\n", path);
+		fclose(file);
+		exit(1);
+	}
+	if (time_slot <= 0 || num_cpus <= 0 || num_processes <= 0) {
+		fprintf(stderr,
+			"Invalid configuration: time_slot=%d num_cpus=%d num_processes=%d\n",
+			time_slot, num_cpus, num_processes);
+		fclose(file);
+		exit(1);
+	}
 	ld_processes.path = (char**)malloc(sizeof(char*) * num_processes);
 	ld_processes.start_time = (unsigned long*)
 		malloc(sizeof(unsigned long) * num_processes);
+	if (ld_processes.path == NULL || ld_processes.start_time == NULL) {
+		fprintf(stderr, "Cannot allocate process configuration arrays\n");
+		fclose(file);
+		exit(1);
+	}
 #ifdef MM_PAGING
 	int sit;
 #ifdef MM_FIXED_MEMSZ
@@ -218,31 +239,64 @@ static void read_config(const char * path) {
 	 * Format: (size=0 result non-used memswap, must have RAM and at least 1 SWAP)
 	 *        MEM_RAM_SZ MEM_SWP0_SZ MEM_SWP1_SZ MEM_SWP2_SZ MEM_SWP3_SZ
 	*/
-	fscanf(file, FORMAT_ARG "\n", &memramsz);
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-		fscanf(file, FORMAT_ARG, &(memswpsz[sit])); 
+	if (fscanf(file, FORMAT_ARG "\n", &memramsz) != 1) {
+		fprintf(stderr, "Missing RAM size in configuration '%s'\n", path);
+		fclose(file);
+		exit(1);
+	}
+	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++) {
+		if (fscanf(file, FORMAT_ARG, &(memswpsz[sit])) != 1) {
+			fprintf(stderr, "Missing swap size %d in configuration '%s'\n",
+				sit, path);
+			fclose(file);
+			exit(1);
+		}
+	}
 
-       fscanf(file, "\n"); /* Final character */
+	fscanf(file, "\n"); /* Final character */
 #endif
 #endif
 
 #ifdef MLQ_SCHED
 	ld_processes.prio = (unsigned long*)
 		malloc(sizeof(unsigned long) * num_processes);
+	if (ld_processes.prio == NULL) {
+		fprintf(stderr, "Cannot allocate priority array\n");
+		fclose(file);
+		exit(1);
+	}
 #endif
 	int i;
 	for (i = 0; i < num_processes; i++) {
 		ld_processes.path[i] = (char*)malloc(sizeof(char) * 100);
+		if (ld_processes.path[i] == NULL) {
+			fprintf(stderr, "Cannot allocate process path array\n");
+			fclose(file);
+			exit(1);
+		}
 		ld_processes.path[i][0] = '\0';
 		strcat(ld_processes.path[i], "input/proc/");
 		char proc[100];
 #ifdef MLQ_SCHED
-		fscanf(file, "%lu %s %lu\n", &ld_processes.start_time[i], proc, &ld_processes.prio[i]);
+		if (fscanf(file, "%lu %99s %lu\n",
+				&ld_processes.start_time[i], proc,
+				&ld_processes.prio[i]) != 3 ||
+			ld_processes.prio[i] >= MAX_PRIO) {
+			fprintf(stderr, "Invalid process entry %d in '%s'\n", i, path);
+			fclose(file);
+			exit(1);
+		}
 #else
-		fscanf(file, "%lu %s\n", &ld_processes.start_time[i], proc);
+		if (fscanf(file, "%lu %99s\n",
+				&ld_processes.start_time[i], proc) != 2) {
+			fprintf(stderr, "Invalid process entry %d in '%s'\n", i, path);
+			fclose(file);
+			exit(1);
+		}
 #endif
 		strcat(ld_processes.path[i], proc);
 	}
+	fclose(file);
 }
 
 int main(int argc, char * argv[]) {
@@ -261,6 +315,10 @@ int main(int argc, char * argv[]) {
 	pthread_t * dma = (pthread_t*)malloc(sizeof(pthread_t));
 	struct cpu_args * args =
 		(struct cpu_args*)malloc(sizeof(struct cpu_args) * num_cpus);
+	if (cpu == NULL || dma == NULL || args == NULL) {
+		fprintf(stderr, "Cannot allocate OS thread state\n");
+		return 1;
+	}
 	pthread_t ld;
 	
 	/* Init timer */
@@ -321,6 +379,10 @@ int main(int argc, char * argv[]) {
 		pthread_join(cpu[i], NULL);
 	}
 	pthread_join(ld, NULL);
+	pthread_join(*dma, NULL);
+	free(cpu);
+	free(dma);
+	free(args);
 
 	/* Stop timer */
 	stop_timer();

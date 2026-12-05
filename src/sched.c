@@ -22,6 +22,7 @@ static struct queue_t running_list;
 #ifdef MLQ_SCHED
 static struct queue_t mlq_ready_queue[MAX_PRIO];
 static int slot[MAX_PRIO];
+static int current_prio;
 #endif
 
 int queue_empty(void) {
@@ -29,7 +30,7 @@ int queue_empty(void) {
 	unsigned long prio;
 	for (prio = 0; prio < MAX_PRIO; prio++)
 		if(!empty(&mlq_ready_queue[prio])) 
-			return -1;
+			return 0;
 #endif
 	return (empty(&ready_queue) && empty(&run_queue));
 }
@@ -42,6 +43,7 @@ void init_scheduler(void) {
 		mlq_ready_queue[i].size = 0;
 		slot[i] = MAX_PRIO - i; 
 	}
+	current_prio = 0;
 #endif
 	ready_queue.size = 0;
 	run_queue.size = 0;
@@ -60,12 +62,24 @@ struct pcb_t * get_mlq_proc(void) {
 	struct pcb_t * proc = NULL;
 
 	pthread_mutex_lock(&queue_lock);
-	/*TODO: get a process from PRIORITY [ready_queue].
-	 *      It worth to protect by a mechanism.
-	 * */
-
+	for (int checked = 0; checked < MAX_PRIO; checked++) {
+		int prio = current_prio;
+		if (empty(&mlq_ready_queue[prio])) {
+			slot[prio] = MAX_PRIO - prio;
+			current_prio = (current_prio + 1) % MAX_PRIO;
+			continue;
+		}
+		proc = dequeue(&mlq_ready_queue[prio]);
+		slot[prio]--;
+		if (slot[prio] == 0) {
+			slot[prio] = MAX_PRIO - prio;
+			current_prio = (current_prio + 1) % MAX_PRIO;
+		}
+		break;
+	}
 	if (proc != NULL)
 		enqueue(&running_list, proc);
+	pthread_mutex_unlock(&queue_lock);
 	return proc;	
 }
 
@@ -74,12 +88,10 @@ void put_mlq_proc(struct pcb_t * proc) {
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
 	pthread_mutex_lock(&queue_lock);
+	purgequeue(&running_list, proc);
+	if (proc->prio >= MAX_PRIO)
+		proc->prio = MAX_PRIO - 1;
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);
 }
@@ -89,12 +101,9 @@ void add_mlq_proc(struct pcb_t * proc) {
 	proc->krnl->mlq_ready_queue = mlq_ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	/* TODO: put running proc to running_list
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-       
 	pthread_mutex_lock(&queue_lock);
+	if (proc->prio >= MAX_PRIO)
+		proc->prio = MAX_PRIO - 1;
 	enqueue(&mlq_ready_queue[proc->prio], proc);
 	pthread_mutex_unlock(&queue_lock);	
 }
@@ -115,11 +124,9 @@ struct pcb_t * get_proc(void) {
 	struct pcb_t * proc = NULL;
 
 	pthread_mutex_lock(&queue_lock);
-	/*TODO: get a process from [ready_queue].
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
+	proc = dequeue(&ready_queue);
+	if (proc != NULL)
+		enqueue(&running_list, proc);
 	pthread_mutex_unlock(&queue_lock);
 
 	return proc;
@@ -129,24 +136,15 @@ void put_proc(struct pcb_t * proc) {
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->running_list = &running_list;
 
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
-
 	pthread_mutex_lock(&queue_lock);
-	enqueue(&run_queue, proc);
+	purgequeue(&running_list, proc);
+	enqueue(&ready_queue, proc);
 	pthread_mutex_unlock(&queue_lock);
 }
 
 void add_proc(struct pcb_t * proc) {
 	proc->krnl->ready_queue = &ready_queue;
 	proc->krnl->running_list = &running_list;
-
-	/* TODO: put running proc to running_list 
-	 *       It worth to protect by a mechanism.
-	 * 
-	 */
 
 	pthread_mutex_lock(&queue_lock);
 	enqueue(&ready_queue, proc);
