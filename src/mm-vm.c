@@ -182,20 +182,9 @@ static int vm_validate_overlap_mm(struct mm_struct *mm, int vmaid, addr_t vmasta
  */
 int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, addr_t vmaend)
 {
-  /* TOTO with new address scheme, the size need tobe aligned 
-   *      the raw inc_sz maybe not fit pagesize
-   */ 
+  if (caller == NULL)
+    return -1;
 
-<<<<<<< Updated upstream
-  /* 
-   * TODO Validate overlap of obtained region 
-   *if (validate_overlap_vm_area(caller, vmaid, area->rg_start, area->rg_end) < 0)
-   *   return -1;  //Overlap and failed allocation 
-   */
-
-  /* TODO: Obtain the new vm area based on vmaid */
-
-=======
   return vm_validate_overlap_mm(caller->mm, vmaid, vmastart, vmaend);
 }
 
@@ -215,8 +204,14 @@ int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, a
  *@caller: caller
  *@mm: memory map that owns the vm area
  *@vmaid: ID vm area to grow
- *@inc_sz: increment size
+ *@inc_sz: increment size in bytes (NOT page aligned)
  *
+ * sbrk always moves by exactly inc_sz (libmem relies on that). Pages are
+ * mapped only when the new break goes past vm_end. vm_end and sbrk are
+ * updated only after the mapping succeeded.
+ * Returns 0 on success, -1 on failure (area unchanged). inc_sz == 0 is a
+ * successful no-op.
+ * NOTE: the pages are mapped with vm_map_ram(), which maps into caller->mm.
  */
 int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr_t inc_sz)
 {
@@ -266,7 +261,6 @@ int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr
 
   cur_vma->vm_end = new_end;
   cur_vma->sbrk = new_sbrk;
->>>>>>> Stashed changes
 
   return 0;
 }
