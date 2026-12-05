@@ -14,19 +14,20 @@ struct timer_id_t {
 	pthread_cond_t event_cond;
 	pthread_mutex_t event_lock;
 	pthread_cond_t timer_cond;
+	pthread_mutex_t timer_lock;
 };
 
-int start_timer(void);
+void start_timer();
 
-void stop_timer(void);
+void stop_timer();
 
-struct timer_id_t *attach_event(void);
+struct timer_id_t * attach_event();
 
 void detach_event(struct timer_id_t * event);
 
 void next_slot(struct timer_id_t* timer_id);
 
-uint64_t current_time(void);
+uint64_t current_time();
 
 #ifdef __cplusplus
 }
