@@ -31,7 +31,7 @@
 - `MEMPHY_put_freefp(mp,fpn)`: 0, or -1 if `fpn` is not currently allocated from this
   device (double free / never allocated / out of range). **Callers should check the result.**
 - `MEMPHY_read/write(mp,addr,...)`: -1 when `addr >= maxsz` or the device has no storage.
-- Frame lists, byte reads and writes, and the sequential cursor share one internal mutex.
+- Free-list operations are protected by one internal mutex. Byte read/write are not locked.
 - Open issue for M3: `memphy_struct.maxsz` is `int` (in `os-mm.h`), so devices over 2 GiB
   are rejected. The configs use 256 MiB, so this is fine for now.
 
@@ -40,8 +40,7 @@
   `mm-vm.c` has its own overlap check and does not depend on the `OVERLAP` macro in `mm.h`.
 - `vm_start..vm_end` is mapped (page granular); `vm_start..sbrk` is handed out (byte granular).
 - `inc_vma_limit_mm(caller, mm, vmaid, inc_sz)`: `sbrk` moves by exactly `inc_sz`; pages are
-  mapped only when the new break passes `vm_end`. M3's `vm_map_ram` maps user pages and
-  `vm_map_kernel` maps kernel pages. `vm_end`/`sbrk` change
+  mapped (via M3's `vm_map_ram`) only when the new break passes `vm_end`. `vm_end`/`sbrk` change
   only after the mapping succeeded. Returns 0, or -1 with the area unchanged.
   `inc_sz == 0` is a successful no-op (returns 0).
 - The overlap check runs against the `mm` being grown (process or kernel).
@@ -66,7 +65,7 @@
 - Commit tested: e0be9ff
 - Environment: Windows 10/11, MSYS2 UCRT64, GCC 14.1.0
 - Command: `gcc -std=gnu11 -Wall -Iinclude -pthread tests/m2/test_mmvm.c src/mm-vm.c -o test_mmvm.exe && test_mmvm.exe`
-- Expected: 70 checks, 0 failed (the user and kernel page mappers and swap copy are stubbed)
+- Expected: 70 checks, 0 failed (`vm_map_ram` and `__swap_cp_page` are stubs that enforce M3's contract)
 - Observed: 70 checks, 0 failed -> PASS
 - Result: [x] PASS [ ] FAIL
 

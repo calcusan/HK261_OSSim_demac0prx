@@ -130,11 +130,11 @@ struct pte_walk_result {
 
 static addr_t *allocate_page_table(void)
 {
-  addr_t *table = malloc(PAGING64_MAX_PGN * sizeof(*table));
+  addr_t *table = malloc(PAGING64_TABLE_ENTRIES * sizeof(*table));
   if (table == NULL)
     return NULL;
 
-  for (size_t i = 0; i < PAGING64_MAX_PGN; i++)
+  for (size_t i = 0; i < PAGING64_TABLE_ENTRIES; i++)
     table[i] = 0;
 
   return table;
@@ -551,6 +551,17 @@ addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapst
 {
   if (caller == NULL || caller->krnl == NULL)
     return (addr_t)-1;
+  /* VMA growth supplies its bounds but does not forward the target mm. */
+  if (OVERLAP(astart, aend, PAGING64_KERNEL_HEAP_START, PAGING64_KERNEL_HEAP_END)) {
+    struct mm_struct *kernel_mm = caller->krnl->mm;
+    const struct vm_area_struct *heap = kernel_mm != NULL ? kernel_mm->mmap : NULL;
+    if (astart != PAGING64_KERNEL_HEAP_START || aend > PAGING64_KERNEL_HEAP_END ||
+        heap == NULL || heap->vm_start != astart || heap->vm_end != mapstart)
+      return (addr_t)-1;
+
+    return map_ram_range(caller, kernel_mm, astart, aend, mapstart, incpgnum, ret_rg);
+  }
+
   return map_ram_range(caller, caller->mm, astart, aend, mapstart, incpgnum, ret_rg);
 }
 
@@ -606,11 +617,10 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
 /*
  *Initialize a empty Memory Management instance
  * @mm:     self mm
- * @caller: mm owner
+ * @caller: process owner, or NULL for the kernel's address space
  */
 int init_mm(struct mm_struct *mm, struct pcb_t *caller)
 {
-  (void)caller;
   if (mm == NULL) {
     return -1;
   }
@@ -649,7 +659,7 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
 
   /* By default the owner comes with at least one vma */
   vma0->vm_id = 0;
-  vma0->vm_start = 0;
+  vma0->vm_start = caller == NULL ? PAGING64_KERNEL_HEAP_START : 0;
   vma0->vm_end = vma0->vm_start;
   vma0->sbrk = vma0->vm_start;
   vma0->vm_freerg_list = NULL;
@@ -698,7 +708,7 @@ static int release_pte_backing(addr_t entry, struct krnl_t *krnl)
 static int destroy_page_table(addr_t *table, int level, struct krnl_t *krnl)
 {
   int result = 0;
-  for (size_t index = 0; index < PAGING64_MAX_PGN; index++) {
+  for (size_t index = 0; index < PAGING64_TABLE_ENTRIES; index++) {
     addr_t entry = table[index];
     if (entry == 0)
       continue;
@@ -863,7 +873,7 @@ static void print_pgtbl_level(const addr_t *table, int level, addr_t prefix,
   unsigned int shift = shifts[level];
   addr_t entry_mask = ((addr_t)1 << shift) - 1;
 
-  for (size_t index = 0; index < PAGING64_MAX_PGN; index++) {
+  for (size_t index = 0; index < PAGING64_TABLE_ENTRIES; index++) {
     addr_t va = prefix | ((addr_t)index << shift);
     if (level == 0 && (va & ((addr_t)1 << PAGING64_ADDR_PGD_HIBIT)) != 0)
       va |= ~(((addr_t)1 << PAGING64_CPU_BUS_WIDTH) - 1);

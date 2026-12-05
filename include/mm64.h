@@ -4,13 +4,18 @@
 #include "mm.h"
 #define MM64_BITS_PER_LONG 64
 
-#define PAGING64_CPU_BUS_WIDTH 57 /* 57 bit bus - MAX SPACE 4MB */
+#define PAGING64_CPU_BUS_WIDTH 57
 #define PAGING64_PAGESZ  4096      /* 4KB or 12-bits PAGE NUMBER */
 
 #define GENMASK64(h, l) \
 	(((~0ULL) << (l)) & (~0ULL >> (MM64_BITS_PER_LONG  - (h) - 1)))
 
-#define PAGING64_MAX_PGN  (DIV_ROUND_UP(BIT_ULL(21),PAGING64_PAGESZ))
+#define PAGING64_TABLE_ENTRIES 512
+
+/* The simulator reserves the second 2 MiB of virtual addresses for its kernel heap. */
+#define PAGING64_KERNEL_HEAP_START BIT_ULL(21)
+#define PAGING64_KERNEL_HEAP_END BIT_ULL(22)
+#define PAGING64_MAX_PGN (PAGING64_KERNEL_HEAP_END / PAGING64_PAGESZ)
 #define PAGING64_PAGE_ALIGNSZ(sz) (DIV_ROUND_UP(sz,PAGING64_PAGESZ)*PAGING64_PAGESZ)
 
 
