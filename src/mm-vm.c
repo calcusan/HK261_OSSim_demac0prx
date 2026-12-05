@@ -31,7 +31,8 @@ struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid)
 
 int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn, addr_t swpfpn)
 {
-  if (caller == NULL || caller->krnl == NULL)
+  if (caller == NULL || caller->krnl == NULL ||
+      caller->krnl->mram == NULL || caller->krnl->active_mswp == NULL)
     return -1;
   return __swap_cp_page(caller->krnl->mram, vicfpn, caller->krnl->active_mswp, swpfpn);
 }
@@ -46,7 +47,7 @@ int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn, addr_t swpfpn)
  */
 struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, addr_t alignedsz)
 {
-  if (caller == NULL)
+  if (caller == NULL || alignedsz == 0)
     return NULL;
 
   struct vm_area_struct *cur_vma = get_vma_by_num(caller->mm, vmaid);
@@ -115,7 +116,7 @@ int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr
 #else
   const addr_t pgsz = PAGING_PAGESZ;
 #endif
-  if (caller == NULL || mm == NULL || inc_sz == 0)
+  if (caller == NULL || mm == NULL)
     return -1;
 
   int user_mm = mm == caller->mm;
@@ -131,6 +132,9 @@ int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr
   if (cur_vma == NULL || cur_vma->vm_start > cur_vma->sbrk ||
       cur_vma->sbrk > cur_vma->vm_end || inc_sz > (addr_t)-1 - cur_vma->sbrk)
     return -1;
+
+  if (inc_sz == 0)
+    return 0;
 
   /* The space between sbrk and vm_end is already mapped: just move sbrk */
   addr_t new_sbrk = cur_vma->sbrk + inc_sz;
