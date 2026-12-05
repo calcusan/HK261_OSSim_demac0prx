@@ -28,6 +28,7 @@
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
+#include "dma.h"
 
 static int time_slot;
 static int num_cpus;
@@ -85,6 +86,7 @@ static void * cpu_routine(void * args) {
 				free(proc->code->text);
 				free(proc->code);
 			}
+			dma_wait_pid(proc->pid);	/* no DMA may still target its memory */
 			free(proc->page_table);
 			free(proc);
 			proc = get_proc();
@@ -125,19 +127,9 @@ static void * cpu_routine(void * args) {
 
 static void * co_processor(void *arg) {
     (void)arg;
-    /* TODO: Initialize the internal Verilator RTL simulation.
-	 *       This is necessary to ensure that the RTL simulation is ready for DPI calls.
-      */
-    if (rtl_dma_init_simulation() != 0) {
-        printf("Cannot initialize RTL simulation\n");
-        return (void*)1;
-    }
-	
-	/* TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
-     */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
+    /* M5 DMA engine: init the Verilator RTL, then serve DMA requests
+     * asynchronously until dma_engine_stop(); cleans up the RTL on exit */
+    dma_engine_run();
     return NULL;
 }
 
@@ -379,6 +371,7 @@ int main(int argc, char * argv[]) {
 		pthread_join(cpu[i], NULL);
 	}
 	pthread_join(ld, NULL);
+	dma_engine_stop();	/* finish queued DMA, cleanup RTL, close rtl_trace.vcd */
 	pthread_join(*dma, NULL);
 	free(cpu);
 	free(dma);
