@@ -10,5 +10,5 @@ mkdir -p obj
 src/syscalltbl.sh src/syscall.tbl src/syscalltbl.lst || exit 1
 gcc -std=gnu11 -g -Iinclude -pthread tests/m4/test_m4.c \
     src/libmem.c src/libstd.c src/syscall.c src/sys_mem.c src/sys_listsyscall.c \
-    src/mm-vm.c src/mm-memphy.c -o obj/test_m4 || exit 1
+    src/mm-vm.c src/mm-memphy.c src/sched.c src/queue.c -o obj/test_m4 || exit 1
 ./obj/test_m4
