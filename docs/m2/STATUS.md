@@ -71,14 +71,16 @@
 
 ### Test ID: T3-integration - small RAM configs
 - Owner: M2 / Nguyễn Đức Phi Long / 2452689
-- Commit tested: <SHA>
-- Environment: WSL2 Ubuntu <version>, GCC <version>, Verilator <version>
-- Command (repo root, after `make`): `timeout 30 ./os os_1_mlq_paging_small_4K; echo $?` and the same with `os_1_mlq_paging_small_1K`
+- Commit tested: cc0e01c
+- Environment: Ubuntu 26.04.1 LTS (VMware VM), GCC 15.2.0, Verilator 5.032
+- Command (repo root, after `make`): `timeout 10 stdbuf -oL ./os os_1_mlq_paging_small_4K; echo $?` and the same with `os_1_mlq_paging_small_1K`
 - Expected: exit code is not 124 (hang) or 139 (crash). For `_small_1K` stderr shows
   `init_memphy: size 2048 is smaller than one page (4096 bytes), no frame available`.
   Processes that cannot get memory fail cleanly.
-- Observed: <paste exit codes and the first lines of output>
-- Result: [ ] PASS [ ] FAIL [ ] BLOCKED (reason: <e.g. scheduler not merged>)
+- Observed: build OK. Both configs exit=124 with 0 "Dispatched process" lines; log stops after
+  "Initialized dma_rtl simulation". `_small_1K` prints the expected init_memphy message and does not crash.
+  `src/queue.c` (3 TODO) and `src/sched.c` (6 TODO) are still unimplemented, so no process is ever dispatched.
+- Result: [ ] PASS [ ] FAIL [x] BLOCKED (reason: scheduler not merged (M1); re-run after queue.c/sched.c land)
 
 ## 4. Environment notes
 - Unit tests: Windows 10/11, MSYS2 UCRT64, GCC 14.1.0 (native build is enough for P1/P2).
