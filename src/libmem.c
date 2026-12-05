@@ -349,6 +349,10 @@ int pg_getval(struct mm_struct *mm, addr_t addr, BYTE *data, struct pcb_t *calle
 
   addr_t phyaddr = (addr_t)fpn * LM_PAGESZ + off;
 
+  /* Async DMA: wait only if a transfer is still copying into this byte */
+  if (dma_wait_range(caller->krnl->mram, phyaddr, 1, 0) != DMA_OK)
+    return -1;
+
   /* MEMPHY READ: SYSCALL 17 sys_memmap with SYSMEM_IO_READ */
   struct sc_regs regs;
   regs.a1 = SYSMEM_IO_READ;
@@ -378,6 +382,10 @@ int pg_setval(struct mm_struct *mm, addr_t addr, BYTE value, struct pcb_t *calle
     return -1; /* invalid page access */
 
   addr_t phyaddr = (addr_t)fpn * LM_PAGESZ + off;
+
+  /* Async DMA: wait only if a transfer still reads or writes this byte */
+  if (dma_wait_range(caller->krnl->mram, phyaddr, 1, 1) != DMA_OK)
+    return -1;
 
   /* MEMPHY WRITE: SYSCALL 17 sys_memmap with SYSMEM_IO_WRITE */
   struct sc_regs regs;
@@ -658,10 +666,11 @@ int libmem_dma_memcpy(struct pcb_t *caller, uint32_t src, uint32_t dst, uint32_t
   pthread_mutex_unlock(&kmm_lock);
   pthread_mutex_unlock(&mmvm_lock);
 
-  /* Wait outside the locks so other CPUs keep running; also collects pieces
-   * already queued when a later piece failed */
-  if (submitted && dma_wait_pid(caller->pid) != DMA_OK)
-    ret = -1;
+  /* Success: return now, the CPU runs on while the co-processor copies.
+   * pg_getval/pg_setval wait only when they touch bytes still being copied.
+   * Failure: collect the pieces already queued before reporting the error. */
+  if (ret != 0 && submitted)
+    dma_wait_pid(caller->pid);
   return ret;
 }
 
