@@ -4,8 +4,8 @@
  * Real code under test : all M4 files above
  * Real code used       : M2 mm-memphy.c (RAM/SWAP frames), M2 mm-vm.c (inc_vma_limit)
  * Faked in this file   : M3 page table (pte_*, vm_map_ram, __swap_cp_page, ...)
- *                        and M5 do_dma/dma_wait_pid (async: copies happen at
- *                        dma_wait_pid, like the real engine). The fakes follow the contract of the
+ *                        and M5 do_dma/dma_wait_pid/dma_wait_range (async: queued
+ *                        copies happen when the CPU waits, like the real engine). The fakes follow the contract of the
  *                        M3 branch: 4096-byte pages (pgn = vaddr >> 12, MM64),
  *                        PTE bits from mm.h, vm_map_ram maps into caller->mm.
  *
@@ -137,11 +137,12 @@ int print_list_rg(struct vm_rg_struct *rg) { (void)rg; return 0; }
 int print_pgtbl(struct pcb_t *ip, addr_t start, addr_t end) { (void)ip; (void)start; (void)end; return 0; }
 
 /* ------------------------------------------------------------------ */
-/* Fake M5: do_dma only queues, dma_wait_pid performs the copies      */
+/* Fake M5: do_dma only queues; a wait performs the queued copies     */
 /* ------------------------------------------------------------------ */
 
 static int dma_calls = 0;
-static int dma_waits = 0;
+static int dma_waits = 0;        /* dma_wait_pid calls   */
+static int dma_range_waits = 0;  /* dma_wait_range calls that had to wait */
 static struct { struct pcb_t *p; uint64_t src, dst, len; } dma_q[64];
 static int dma_qn = 0;
 
@@ -158,13 +159,13 @@ int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t
    return 0;
 }
 
-int dma_wait_pid(uint32_t pid)
+/* The "engine" finishes the queued copies of pid */
+static int dma_run(uint32_t pid)
 {
    int i, ret = DMA_OK;
    uint64_t j;
    BYTE v;
 
-   dma_waits++;
    for (i = 0; i < dma_qn; i++) {
       if (dma_q[i].p->pid != pid)
          continue;
@@ -175,6 +176,29 @@ int dma_wait_pid(uint32_t pid)
    }
    dma_qn = 0;
    return ret;
+}
+
+int dma_wait_pid(uint32_t pid)
+{
+   dma_waits++;
+   return dma_run(pid);
+}
+
+/* Waits only when [address, address+length) touches a queued destination,
+ * or a queued source when writing */
+int dma_wait_range(struct memphy_struct *ram, uint64_t address, uint64_t length, int is_write)
+{
+   int i;
+
+   for (i = 0; i < dma_qn; i++) {
+      int dst = address < dma_q[i].dst + dma_q[i].len && dma_q[i].dst < address + length;
+      int src = address < dma_q[i].src + dma_q[i].len && dma_q[i].src < address + length;
+      if (dma_q[i].p->krnl->mram == ram && (dst || (is_write && src))) {
+         dma_range_waits++;
+         return dma_run(dma_q[i].p->pid) == DMA_OK ? DMA_OK : DMA_ERR_HW;
+      }
+   }
+   return DMA_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -444,13 +468,16 @@ static void test_dma(void)
    for (i = 0; i < 100; i++)
       libwrite(&w->p, (BYTE)(i * 3), 1, i);
 
-   dma_calls = dma_waits = 0;
+   dma_calls = dma_waits = dma_range_waits = 0;
    CHECK(libmem_dma_memcpy(&w->p, 1, 2, 0, 100) == 0);
    CHECK(dma_calls == 1);
-   CHECK(dma_waits == 1 && dma_qn == 0);        /* finished before returning */
+   CHECK(dma_waits == 0 && dma_qn == 1);        /* returns at once, copy still queued */
+   CHECK(rd(w, 1, 0) == 0);                     /* reading the source does not wait */
+   CHECK(dma_range_waits == 0 && dma_qn == 1);
    for (ok = 1, i = 0; i < 100; i++)
       ok &= rd(w, 2, i) == (uint8_t)(i * 3);
-   CHECK(ok);
+   CHECK(ok);                                   /* reading the destination waited */
+   CHECK(dma_range_waits == 1 && dma_qn == 0);
 
    dma_calls = dma_waits = 0;
    CHECK(libmem_dma_memcpy(&w->p, 1, 2, 50, 60) == -1); /* 50+60 > 100 */

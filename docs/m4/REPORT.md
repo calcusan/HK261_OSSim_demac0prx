@@ -1,6 +1,6 @@
 # M4 — System Calls, User/Kernel Separation and the Memory Library
 
-Report section for M4 (branch `feature/m4-kernel-syscalls`, merged to `main` as PR #6).
+Report section for M4 (branch `feature/m4-kernel-syscalls`, merged to `main` as PR #6 and PR #17).
 
 **Scope.** This section covers the system-call path, the PID-based kernel interface, user/kernel memory separation, the
 memory library used by the CPU (`ALLOC`, `FREE`, `READ`, `WRITE`, `KMALLOC`, `COPY_FROM_USER`, `COPY_TO_USER`,
@@ -9,9 +9,9 @@ memory library used by the CPU (`ALLOC`, `FREE`, `READ`, `WRITE`, `KMALLOC`, `CO
 **Files (M4).** `src/libmem.c`, `src/libstd.c`, `src/syscall.c`, `src/sys_mem.c`, `src/sys_listsyscall.c`,
 `src/syscall.tbl`, `include/libmem.h`, `include/syscall.h`, `tests/m4/*`.
 
-**Code under test.** All runs below use `main` at `1ad9f85` (after M2 PR #14 and M3 PR #15). The M4 files there are
-the same as on `feature/m4-kernel-syscalls`. Build: `make os` with the default `include/os-cfg.h`
-(`MM_PAGING`, `MM64`, `MLQ_SCHED`, `IODUMP`, `PAGETBL_DUMP`).
+**Code under test.** All runs below use `main` at `7644675` (M1 PR #18 starts the DMA engine; M2, M3 and M5 work
+merged) plus the asynchronous-DMA change in `libmem.c` that comes with this report (§1.4). Build: `make os` with
+the default `include/os-cfg.h` (`MM_PAGING`, `MM64`, `MLQ_SCHED`, `IODUMP`, `PAGETBL_DUMP`).
 
 ---
 
@@ -116,7 +116,8 @@ a kernel address. The kernel is reached only through the copy routines, which ch
 | `read rg off` / `write v rg off` | `__read` / `__write` | Rejects an unknown region and `off >= region size`. `pg_getpage` brings the page in (swap-in uses FIFO `find_victim_page` and syscall `SWP_OP`), then syscall `IO_READ`/`IO_WRITE` on the physical address. |
 | `kmalloc size rg` | `__kmalloc` | Contiguous kernel range at kernel `sbrk`, under `kmm_lock`. |
 | `copy_from_user` / `copy_to_user` | see §1.3 | Byte-wise copy; every byte is checked on both sides. |
-| `dma_memcpy` | `libmem_dma_memcpy` | Validates, translates, queues one descriptor per physical piece, then waits with `dma_wait_pid()` **after releasing the locks**. |
+| `dma_memcpy` | `libmem_dma_memcpy` | Validates, translates, queues one descriptor per physical piece with M5's `do_dma()`, and **returns at once**: the CPU runs on while the co-processor copies. Only if a piece fails does it wait (`dma_wait_pid`) to collect the pieces already queued, then return -1. |
+| (every byte access) | `pg_getval` / `pg_setval` | Before touching RAM, call `dma_wait_range()`: wait only if a transfer still owns that byte (reading or writing a DMA destination, or writing a DMA source). Unrelated bytes never wait. |
 | process exit | `free_pcb_memph` | Walks the process's VMAs and returns each RAM or SWAP frame to its device. |
 
 Every function returns 0 on success and -1 on failure. No path returns 0 without doing the work.
@@ -128,12 +129,14 @@ Every function returns 0 on success and -1 on failure. No path returns 0 without
 | `mmvm_lock` (libmem.c) | user region tables, free lists, `sbrk` growth through syscall 17, page-in | `__alloc`, `__free`, `__read`, `__write`, `free_pcb_memph`, `libmem_dma_memcpy` |
 | `kmm_lock` (libmem.c) | kernel `mm`: kernel `sbrk`, kernel region table | `__kmalloc`, `__read_kernel_mem`, `__write_kernel_mem`, `libmem_dma_memcpy` |
 | MEMPHY lock (M2) | frame free lists and RAM bytes | inside `MEMPHY_*` |
-| DMA table lock (M5) | DMA request table | inside `do_dma` / `dma_wait_pid` |
+| DMA table lock (M5) | DMA request table | inside `do_dma` / `dma_wait_pid` / `dma_wait_range` |
 
 Lock order is `mmvm_lock` → `kmm_lock` → M2/M5 internal locks. Only `libmem_dma_memcpy` holds both of mine, and
 it takes them in that order. The copy routines take one lock at a time (read side, release, write side), so they
-cannot form a cycle. No libmem lock is held while waiting for DMA completion, so other CPUs keep allocating while
-the co-processor works.
+cannot form a cycle. `dma_wait_range` is called inside `__read`/`__write`, so it can wait while `mmvm_lock` (or
+`kmm_lock`) is held. That cannot deadlock, because the DMA engine thread never takes either lock, and it only
+happens when the CPU touches bytes that a transfer is still copying. While it lasts, memory instructions on other
+CPUs wait for the lock.
 
 ---
 
@@ -141,7 +144,8 @@ the co-processor works.
 
 ### 2.1 Standalone tests (`tests/m4/test_m4.c`)
 
-These tests use the real M4 code with M2's `mm-vm.c`/`mm-memphy.c`, a fake 4 KB page table and a fake `do_dma`.
+These tests use the real M4 code with M2's `mm-vm.c`/`mm-memphy.c`, a fake 4 KB page table and a fake DMA engine
+(`do_dma` only queues; a wait performs the queued copies).
 To run every group, uncomment all calls in `main()` and run `bash tests/m4/run_m4_tests.sh`.
 
 | Group | What is checked | Result |
@@ -153,9 +157,9 @@ To run every group, uncomment all calls in `main()` and run `bash tests/m4/run_m
 | T5 | swap-in through FIFO victim when RAM is full | pass |
 | T6 | `find_victim_page` returns pages oldest first | pass |
 | T7 | kmalloc + copy_from/to_user | copy logic passes; **3 end-to-end checks fail** in the test's fake page table (see §4, item 2) |
-| T8 | dma_memcpy validation, page split, physical addresses passed to `do_dma` | pass |
+| T8 | dma_memcpy validation, page split, physical addresses passed to `do_dma`; returns before the copy is done, reading the source does not wait, reading the destination waits and sees the copied data | pass |
 | T9 | `free_pcb_memph` returns every RAM/SWAP frame | pass |
-| | **Total** | **109 / 112 pass** |
+| | **Total** | **112 / 115 pass** |
 
 ### 2.2 Syscall listing — `./os os_syscall_list` (program `sc1`: `syscall 0`)
 
@@ -201,18 +205,45 @@ gdb breakpoints on the unmodified binary.
 | PID | Instruction | Return | Why |
 |---:|---|---:|---|
 | 2 | `kmalloc 200 2` | 0 | kernel rg2 = [0x200000, +200) |
-| 2 | `dma_memcpy 1 2 0 4` | -1 | translated and queued: `src=0x12c dst=0x1000 len=4` (physical). The completion wait reported `DMA_ERR_NOENGINE` (-6), see §4 item 1 |
+| 2 | `dma_memcpy 1 2 0 4` | 0 | translated and queued as `src=0x12c dst=0x1000 len=4` (physical). The RTL engine finishes it: `IRQ ticket 64 pid 2: OK (4 bytes, 1 chunk(s), 18 cycles)` |
 | 2 | `copy_from_user 1 4 0 3` | **-1** | kernel region 4 does not exist yet (allocated by the next instruction). Correctly refused |
 | 2 | `kmalloc 200 4` | 0 | kernel rg4 |
 | 2 | `copy_to_user 3 4 0 3` | **-1** | kernel region 3 was never allocated. Refused |
 | 2 | `free 2` | **-1** | user region 2 does not exist (2 is a *kernel* region). A user `free` cannot release kernel memory |
 | 2 | `free 1` | 0 | |
 | 2 | `free 3` | **-1** | never allocated |
-| 4 | `dma_memcpy 1 2 0 4` | -1 | queued `src=0x212c dst=0x1190`. PID 4's user page is frame 2, a different frame from PID 2 |
+| 4 | `dma_memcpy 1 2 0 4` | 0 | queued as `src=0x212c dst=0x1190`. PID 4's user page is frame 2, a different frame from PID 2. `IRQ ticket 128 pid 4: OK` |
 | 4 | `copy_from_user 1 4 0 3` | 0 | kernel rg4 exists now (allocated by PID 2), so the copy goes through. See §4 item 3 |
 
-The `[DMA]` line is printed by M5's engine. It shows that the DMA engine receives **physical** addresses
-produced by the M4 translation: `0x12c` = frame 0 + VA 300 for user region 1, and `0x1000` = kernel frame 1.
+The `[DMA]` lines are printed by M5's engine. They show that the DMA engine receives **physical** addresses
+produced by the M4 translation: `0x12c` = frame 0 + VA 300 for user region 1, and `0x1000` = kernel frame 1. At exit
+the engine reports `2 request(s), 0 error(s), 8 bytes, 36 cycles`.
+
+### 2.5 Asynchronous DMA — `DMA_CYCLE_DELAY_US=500 ./os test_m5_async`
+
+Program `test_m5_dma` (M5's test): `alloc 300 0`, `alloc 300 1`, `write 65 0 0`, `write 66 0 255`,
+`dma_memcpy 0 1 0 256`, six `calc`, `read 1 0 0`, `read 1 255 0`. `DMA_CYCLE_DELAY_US` slows the RTL model so
+the overlap is visible.
+
+```
+Time slot   5
+[DMA] pid 1: request accepted as ticket 64 (src=0x0 dst=0x12c len=256), CPU continues
+[DMA] ticket 64 pid 1: start src=0x0 dst=0x12c len=256
+Time slot   6        <- CPU keeps executing calc while the co-processor copies
+...
+Time slot  12
+[DMA] CPU read at 0x12c waits: ticket 64 (pid 1) is still copying there
+[DMA] IRQ ticket 64 pid 1: OK (256 bytes, 1 chunk(s), 522 cycles)
+read region=1 offset=0 value=65
+Time slot  13
+read region=1 offset=255 value=66
+```
+
+* `DMA_MEMCPY` returns in slot 5, and the process runs six more instructions (slots 6–12) while the copy runs.
+* The first `READ` of the destination is the first access that conflicts with the transfer, so only it waits
+  (`dma_wait_range`), until the completion interrupt.
+* The values read back (65 at offset 0, 66 at offset 255) are the bytes written to the source, copied by the RTL
+  model at physical addresses `0x0 → 0x12c`.
 
 ---
 
@@ -296,8 +327,9 @@ so the interface can grow without changing existing callers.
 
 A system call runs inside `run()` on the CPU thread, as one instruction in one time slot. The timer only advances
 when *every* CPU has called `next_slot()` (`timer.c`). A system call that takes too long therefore freezes the
-clock for the whole machine, and a call that never returns hangs the simulator. We measured this with the DMA wait
-(`os_2_singleCPU_mlq_paging`, wall-clock timestamps added by a pipe):
+clock for the whole machine, and a call that never returns hangs the simulator. We measured this on an earlier
+build (`main` at `1ad9f85`), where the DMA engine thread was not started yet and `DMA_MEMCPY` still waited for
+completion (`os_2_singleCPU_mlq_paging`, wall-clock timestamps added by a pipe):
 
 ```
    0.00s (+ 0.00s) [DMA] pid 2: request accepted as ticket 64 (src=0x12c dst=0x1000 len=4), CPU continues
@@ -310,19 +342,21 @@ How we handle it now:
 
 1. **Bounded loops.** Every size is checked against the region length *before* the loop starts, so a copy or DMA
    request cannot loop past its region.
-2. **Bounded waits.** `DMA_MEMCPY` waits with `dma_wait_pid()`, which sleeps in 100 ms timed waits and gives up
+2. **Bounded waits.** Every DMA wait (`dma_wait_pid`, `dma_wait_range`) sleeps in 100 ms timed waits and gives up
    after about 5 s with no engine progress (`DMA_ERR_NOENGINE`). The instruction then fails with -1 instead of
-   hanging. This is the 5.03 s gap above: the engine thread was not started (§4 item 1), and the call was
-   detected and ended after the timeout.
-3. **No locks held while waiting.** `mmvm_lock`/`kmm_lock` are released before the wait, so a slow DMA does not
-   block memory operations on other CPUs.
+   hanging. This is the 5.03 s gap above: the engine was not running, and each call was detected and ended by the
+   timeout. With the engine running (current `main`) the same run takes 0.01 s.
+3. **Do not wait at all if possible.** `DMA_MEMCPY` is now asynchronous (§2.5): it returns as soon as the request is
+   queued, and a later instruction waits only if it touches bytes that are still being copied. The long operation
+   runs on the co-processor instead of inside the system call.
 
 What a full solution would add (it needs scheduler support from M1):
 
 * a watchdog in the timer thread that records when each CPU started its slot, warns when a CPU has not called
   `next_slot()` within a limit, and marks the process;
-* blocking calls made asynchronous: put the process in a WAITING state on a wait queue, give the CPU to another
+* when an access must wait for DMA, put the process in a WAITING state on a wait queue and give the CPU to another
   process, and let the DMA completion callback (`dma_done_callback`, the "IRQ") move it back to the ready queue.
+  Today the CPU thread itself sleeps in `dma_wait_range`.
 
 ### Q3 (p. 25) — What happens without synchronization? Example from the kernel memory operations
 
@@ -365,12 +399,14 @@ Consequences in the OS:
 * **The same failure exists in user memory.** Without `mmvm_lock`, two CPUs can edit a free list at once: one
   node is unlinked twice, or freed while another CPU still walks it. The result is a lost region, a double
   allocation, or a crash on freed memory. Without M2's MEMPHY lock, the same free frame can be given to two pages.
-* **DMA.** If a region were freed while the co-processor still copies into it, the engine would write into memory
-  that now belongs to someone else. This is why `libmem_dma_memcpy` waits for completion before returning.
+* **DMA.** The co-processor writes RAM while CPUs keep running. Without coordination, a CPU could read a destination
+  before the copy is done (stale data), or overwrite a source while it is being read (corrupt copy). This is why
+  every byte access calls `dma_wait_range` first, and why `os.c` waits for a finished process's DMA
+  (`dma_wait_pid`) before its memory is released.
 
 **What we do.** Section 1.5: one lock per shared structure (`mmvm_lock`, `kmm_lock`, plus M2/M5's own locks). There
-is a fixed lock order (`mmvm_lock` → `kmm_lock` → M2/M5), so there is no lock-order deadlock, and no lock is held
-while waiting for the co-processor.
+is a fixed lock order (`mmvm_lock` → `kmm_lock` → M2/M5), so there is no lock-order deadlock. A CPU waits for the
+co-processor only when it touches bytes a transfer still owns.
 
 ### Q4 (p. 26, §3.3) — PID passing and allocation state
 
@@ -384,8 +420,8 @@ while waiting for the co-processor.
 
 | # | Issue | Effect seen | Owner / fix |
 |---|---|---|---|
-| 1 | `co_processor()` in `os.c` initialises the RTL but never starts M5's engine (`dma_engine_run`) | `DMA_MEMCPY` is queued with correct physical addresses, but every wait times out after 5 s with `DMA_ERR_NOENGINE` and the instruction returns -1 | M1: add the start-up code from `docs/m5/API_CONTRACT.md` §5 |
-| 2 | `vm_map_ram()` has no `mm` argument. On `main`, M3 routes any range inside the kernel heap (`0x200000…`) to `krnl->mm`, so kmalloc pages land in the kernel page table (the full-OS copy in §2.4 works). The fake page table in `tests/m4/test_m4.c` still maps every range into the caller's table, starting the kernel heap at 0 | standalone T7: 3/112 checks fail. Test-harness issue only, not the OS | M4: update the fake `vm_map_ram` in `test_m4.c` to follow M3's rule |
+| 1 | `pg_getpage` can pick a victim frame for swap-out while a DMA transfer still uses it | the swapped-out copy could miss bytes the engine has not written yet. Not seen in the test configs, which have enough RAM that the swap path does not run | M4: skip frames for which M5's `dma_frame_busy()` is true in `find_victim_page` |
+| 2 | `vm_map_ram()` has no `mm` argument. On `main`, M3 routes any range inside the kernel heap (`0x200000…`) to `krnl->mm`, so kmalloc pages land in the kernel page table (the full-OS copy in §2.4 works). The fake page table in `tests/m4/test_m4.c` still maps every range into the caller's table, starting the kernel heap at 0 | standalone T7: 3/115 checks fail. Test-harness issue only, not the OS | M4: update the fake `vm_map_ram` in `test_m4.c` to follow M3's rule |
 | 3 | The kernel region table is global: region IDs in `krnl->mm->symrgtbl` are shared by all processes | PID 4 copied into kernel region 4 allocated by PID 2 (§2.4); a second `kmalloc` with the same ID overwrites the entry | M4: key kernel regions by (PID, ID) or keep one kernel table per process |
 | 4 | Unknown syscall numbers (`syscall 101` in `sc2`, `syscall 440` in `sc3`) go to `__sys_ni_syscall`, which returns 0 | an unsupported call looks successful | M4: return -1 from `__sys_ni_syscall` |
 | 5 | `find_running_proc()` reads `running_list` without the scheduler's `queue_lock` (static in `sched.c`) | possible stale read while a CPU enqueues or purges | M1: export a locked lookup by PID from `sched.c` |
@@ -400,7 +436,8 @@ while waiting for the co-processor.
 make clean && make os
 ./os os_syscall_list                       # §2.2
 ./os os_1_singleCPU_mlq_paging             # §2.3 (process m0s, PID 2)
-./os os_2_singleCPU_mlq_paging             # §2.4, and the 5 s DMA waits in Q2
+./os os_2_singleCPU_mlq_paging             # §2.4
+DMA_CYCLE_DELAY_US=500 ./os test_m5_async  # §2.5 asynchronous DMA
 bash tests/m4/run_m4_tests.sh              # §2.1 (uncomment the groups in main() to run all)
 bash tests/m4/run_race_demo.sh             # Q3 race experiment
 ```

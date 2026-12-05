@@ -15,6 +15,7 @@
 /* The demo never uses DMA: stub the M5 entry points libmem.c links against */
 int do_dma(struct pcb_t *c, uint64_t s, uint64_t d, uint64_t l) { (void)c; (void)s; (void)d; (void)l; return -1; }
 int dma_wait_pid(uint32_t pid) { (void)pid; return 0; }
+int dma_wait_range(struct memphy_struct *r, uint64_t a, uint64_t l, int w) { (void)r; (void)a; (void)l; (void)w; return 0; }
 
 #define NCPU 4
 #define ROUNDS 2000
