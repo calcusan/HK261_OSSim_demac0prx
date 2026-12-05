@@ -1,6 +1,6 @@
 /*
- * M2 standalone tests for src/mm-vm.c. vm_map_ram and __swap_cp_page are
- * replaced by stubs that enforce M3's contract, so no page table is needed.
+ * M2 standalone tests for src/mm-vm.c. The page mappers and swap copy
+ * are stubbed, so no page table is needed.
  *
  * Build & run from the repository root:
  *   gcc -std=gnu11 -Wall -Iinclude -pthread tests/m2/test_mmvm.c \
@@ -30,13 +30,14 @@ int inc_vma_limit_mm(struct pcb_t *caller, struct mm_struct *mm, int vmaid, addr
 
 /* ---- stubs for M3's functions ---- */
 static int map_calls, map_fail;
+static struct mm_struct *mapped_mm;
 static addr_t m_astart, m_aend, m_mapstart;
 static int m_pages;
 
-addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend,
-                  addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
+static addr_t map_pages(struct mm_struct *mm, addr_t astart, addr_t aend,
+                        addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
-   (void)caller;
+   mapped_mm = mm;
    map_calls++;
    m_astart = astart; m_aend = aend; m_mapstart = mapstart; m_pages = incpgnum;
    if (map_fail) return (addr_t)-1;
@@ -47,6 +48,18 @@ addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend,
    ret_rg->rg_start = mapstart;
    ret_rg->rg_end = mapstart + (addr_t)incpgnum * PG;
    return 0;
+}
+
+addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend,
+                  addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
+{
+   return map_pages(caller->mm, astart, aend, mapstart, incpgnum, ret_rg);
+}
+
+addr_t vm_map_kernel(struct pcb_t *caller, addr_t astart, addr_t aend,
+                     addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
+{
+   return map_pages(caller->krnl->mm, astart, aend, mapstart, incpgnum, ret_rg);
 }
 
 static int swap_calls;
@@ -218,15 +231,16 @@ static void t6_inc_mm(void)
    struct vm_area_struct *pv = mk_vma(p->mm, 0, 0, 0);
    struct mm_struct *km = calloc(1, sizeof(*km));          /* "kernel" mm */
    struct vm_area_struct *kv = mk_vma(km, 0, 0, 0);
-   printf("T6 inc_vma_limit_mm (process vs other mm)\n");
+   printf("T6 inc_vma_limit_mm (process vs kernel mm)\n");
+   p->krnl->mm = km;
 
    map_calls = 0;
    CHECK(inc_vma_limit_mm(p, km, 0, 100) == 0);        /* grows km, not p->mm */
-   CHECK(kv->sbrk == 100 && kv->vm_end == PG && map_calls == 1);
+   CHECK(kv->sbrk == 100 && kv->vm_end == PG && map_calls == 1 && mapped_mm == km);
    CHECK(pv->sbrk == 0 && pv->vm_end == 0);
 
    CHECK(inc_vma_limit_mm(p, p->mm, 0, 50) == 0);      /* same as wrapper */
-   CHECK(pv->sbrk == 50 && pv->vm_end == PG);
+   CHECK(pv->sbrk == 50 && pv->vm_end == PG && mapped_mm == p->mm);
 
    /* overlap is checked against the mm that is being grown */
    mk_vma(km, 1, 2 * PG, 3 * PG);
